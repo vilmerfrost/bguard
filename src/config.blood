@@ -55,20 +55,53 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
     r
 }
 
+fn escalation(value: toml.Value) -> Escalation fails { Invalid } {
+    let .Table { entries } = value else { fail Invalid {} }
+    let r = Escalation {}
+    let has_tools = false
+    for entry in entries {
+        let k = entry.key
+        if k == "name" { r.name = scalar(entry.value)? }
+        else if k == "always" {
+            let .Bool { v } = entry.value else { fail Invalid {} }
+            r.always = v
+        } else if k == "match_tools" {
+            let .Array { items } = entry.value else { fail Invalid {} }
+            has_tools = true
+            if !items.is_empty() { r.tools = strings(entry.value)? }
+        } else if k == "match_path_globs" { r.paths = strings(entry.value)? }
+        else if k == "match_commands" { r.commands = strings(entry.value)? }
+        else if k == "match_substrings" { r.substrings = strings(entry.value)? }
+        else if k == "if_file_exists" { r.file = scalar(entry.value)? }
+        else if k == "if_dir_nonempty" { r.dir = scalar(entry.value)? }
+        else if k == "if_env_set" {
+            r.env = scalar(entry.value)?
+            if r.env.contains("=") { fail Invalid {} }
+        } else if k == "if_env_equals" { r.equals = env_pair(entry.value)? }
+        else { fail Invalid {} }
+    }
+    if r.name == "" || (!r.always && !has_tools && r.paths.is_empty() &&
+        r.commands.is_empty() && r.substrings.is_empty() && r.file == "" && r.dir == "" &&
+        r.env == "" && r.equals.is_empty()) { fail Invalid {} }
+    r
+}
+
 fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
     let .Table { entries } = item else { fail Invalid {} }
     let m = Map.new<str,str>()
     for entry in entries {
-        if !one(entry.key, ["name","cmd","command","file","file_path","tool","cwd","expect","expected"]) { fail Invalid {} }
+        if !one(entry.key, ["name","cmd","command","file","file_path","tool","cwd","expect","expected","expect_rule"]) { fail Invalid {} }
         m.insert(entry.key.clone(),scalar(entry.value)?)
     }
     let cmd = pick(m, ["cmd","command"])?
     let file = pick(m, ["file","file_path"])?
     let expected = pick(m, ["expect","expected"])?
-    if !one(expected, ["deny","allow","defer"]) || (cmd == "" && file == "") { fail Invalid {} }
+    if !one(expected, ["deny","allow","defer","escalate"]) || (cmd == "" && file == "") { fail Invalid {} }
     let tool = if cmd == "" { "file" } else { "shell" }
-    ToolEvent { command: move cmd, file_path: move file, expected: move expected,
-        tool_name: m.get("tool") ?? tool.clone(), cwd: m.get("cwd") ?? "." }
+    let e = ToolEvent { command: move cmd, file_path: move file, expected: move expected,
+        expect_rule: m.get("expect_rule") ?? "", cwd: m.get("cwd") ?? "." }
+    set_tool(mut e,m.get("tool") ?? tool.clone())?
+    e
 }
 
 // Parse each document separately. A broken fragment cannot borrow a header or
@@ -79,9 +112,13 @@ fn append_policy(mut p: Policy, mut ids: Set<str>, s: str) fails { Invalid } {
     let .Table { entries } = doc else { fail Invalid {} }
     for entry in entries {
         let .Array { items } = entry.value else { fail Invalid {} }
-        if items.len() > 1024 || !one(entry.key, ["rules","tests"]) { fail Invalid {} }
+        if items.len() > 1024 || !one(entry.key, ["rules","rule","tests","test","escalate"]) { fail Invalid {} }
         for item in items {
-            if entry.key == "rules" {
+            if entry.key == "escalate" {
+                let r = escalation(item)?
+                if p.escalations.len() >= 1024 || !ids.insert(r.name.clone()) { fail Invalid {} }
+                p.escalations.push(move r)
+            } else if entry.key == "rules" || entry.key == "rule" {
                 let r = rule(item)?
                 if p.rules.len() >= 1024 || !ids.insert(r.id.clone()) { fail Invalid {} }
                 p.rules.push(move r)
@@ -117,6 +154,7 @@ fn load_policies(path: str, dir: str) -> Policy needs { std.sys.Fs } fails { Inv
     let p = if path == "" { Policy {} } else { load_policy(path)? }
     let ids = Set.new<str>()
     for r in p.rules { ids.insert(r.id.clone()) }
+    for r in p.escalations { ids.insert(r.name.clone()) }
     let st = std.sys.Fs.stat(dir) ?? { fail Invalid {} }
     if !(st.kind is .Dir) { fail Invalid {} }
     let root = std.sys.Fs.resolve(dir) ?? { fail Invalid {} }

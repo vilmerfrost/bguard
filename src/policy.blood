@@ -7,7 +7,14 @@ pub struct Rule {
     deny_if_env_equals: Vec<str> = [],
 }
 
+pub struct Escalation {
+    name: str = "", always: bool = false,
+    tools: Vec<str> = [], paths: Vec<str> = [], commands: Vec<str> = [], substrings: Vec<str> = [],
+    file: str = "", dir: str = "", env: str = "", equals: Vec<str> = [],
+}
+
 pub struct Policy {
+    escalations: Vec<Escalation> = [],
     rules: Vec<Rule> = [],
     cases: Vec<ToolEvent> = [],
 }
@@ -19,6 +26,7 @@ pub struct Verdict {
     deny_code: str = "",
     reason: str = "recognized operation",
     commands: Vec<Command> = [],
+    escalate: bool = false, escalate_rule: str = "",
 }
 
 fn deny(id: str, reason: str) -> Verdict {

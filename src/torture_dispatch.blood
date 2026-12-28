@@ -1,0 +1,136 @@
+namespace bguard
+
+// Invoke the release binary with real pipes. The fixed programs here are
+// fixtures. No event supplies an executable, argument or script.
+fn cli_fixture(args: Vec<str>, raw: str, home: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = args.clone()
+    cmd.timeout_ns = 10000000000
+    if home != "" { cmd.env = .Some(["HOME=$home","GUARD_MODE=strict"]) }
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+    let sent = try child.write_all(raw)
+    if !sent.is_ok() {
+        std.sys.IoChild.abort(move child)
+        fail std.sys.io(.Invalid,"fixture")
+    }
+    std.sys.IoChild.close(move child)?
+}
+
+fn successful(out: std.sys.Output) -> bool {
+    out.status == (std.sys.Exit.Code { code: 0 }) && out.stderr == ""
+}
+
+fn blocked(out: std.sys.Output, code: str) -> bool {
+    successful(out) && out.stdout.contains("\"permissionDecision\":\"deny\"") &&
+        out.stdout.contains("\"deny_code\":\"$code\"") && out.stdout.contains("\"hookSpecificOutput\"")
+}
+
+fn sentinel_case(root: str, block: bool) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let policy = std.path.join(root,"route.toml")
+    let marker = std.path.join(root,"invoked")
+    let log = std.path.join(root,"audit.jsonl")
+    let args: Vec<str> = ["dispatch","--provider","claude","--policy",policy.clone(),"--escalate-cmd","/usr/bin/tee",
+        "--escalate-arg",marker.clone(),"--audit",log.clone()]
+    if !block {
+        std.sys.write_text(policy,"[[escalate]]\nname='publish'\nmatch_commands=['git push*']")?
+        let out = cli_fixture(args,r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#,"")?
+        return successful(out) && out.stdout == "{}\n" && !std.sys.Fs.exists(marker)? &&
+            std.sys.Fs.read_text(log)?.contains("\"action\":\"allow\"")
+    }
+    std.sys.write_text(policy,"[[rules]]\nid='review'\nmatch_cmd='ls'\naction='defer'\n[[escalate]]\nname='all'\nalways=true")?
+    for raw in [r#"{"tool_name":"Read","tool_input":{"file_path":".env"}}"#,r#"{"command":"rm -rf /"}"#,r#"{"command":"ls"}"#] {
+        let code = if raw.contains(".env") { "secret" } else if raw.contains("rm") { "destructive" } else { "review" }
+        if !blocked(cli_fixture(args,raw,"")?,code) || std.sys.Fs.exists(marker)? { return false }
+    }
+    let records = std.sys.Fs.read_text(log)?
+    records.contains("\"action\":\"deny\"") && records.contains("\"action\":\"defer\"")
+}
+
+fn forwarding_case(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let policy = std.path.join(root,"proxy.toml")
+    let dir = std.path.join(root,"fragments")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(policy,"[[escalate]]\nname='other'\nmatch_tools=['Read']")?
+    std.sys.write_text(std.path.join(dir,"10-route.toml"),r#"[[escalate]]
+name="change"
+match_tools=["Wr*"]
+match_path_globs=["config/**"]
+match_substrings=["item"]
+if_file_exists="marker"
+if_dir_nonempty="~/fragments"
+if_env_set="GUARD_MODE"
+if_env_equals=["GUARD_MODE","strict"]
+[[escalate]]
+name="publish"
+match_commands=["git push*"]
+"#)?
+    std.sys.write_text(std.path.join(root,"marker"),"")?
+    let missing = std.path.join(root,"absent")
+    let tail = std.path.join(root,"literal ; suffix")
+    std.sys.write_text(tail," END")?
+    let args: Vec<str> = ["dispatch","--provider","claude","--policy",policy.clone(),"--policy-dir",dir.clone(),
+        "--escalate-cmd","/bin/cat","--escalate-arg","-","--escalate-arg",missing.clone(),"--escalate-arg",tail.clone()]
+    let reference = std.sys.command("/bin/cat")
+    reference.args = [missing.clone()]
+    reference.env = .Some(["HOME=$root","GUARD_MODE=strict"])
+    let expected = std.sys.Process.run_status(reference)?
+    if expected.stderr == "" || expected.status == (std.sys.Exit.Code { code: 0 }) { return false }
+    let cwd = std.json.encode(root)
+    for raw in [" \t{\"cwd\":$cwd, \"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"./config/item.txt\"}}\r\n\n",
+        r#" {"tool_name":"Bash", "tool_input": {"command":"echo ok && git 'push' origin feature"}} "#] {
+        let out = cli_fixture(args,raw,root)?
+        if out.status != expected.status || out.stdout != "$raw END" || out.stderr != expected.stderr { return false }
+    }
+    // Exercise pipe backpressure at the exact input cap and a child that
+    // chooses an exit code without reading the whole event.
+    let raw = r#"{"command":"git push origin feature"}"#
+    let pad = " "
+    while pad.len() < 1048576 { pad = "$pad$pad" }
+    raw.push(pad[raw.len()..])
+    let large = cli_fixture(args,raw,root)?
+    if large.status != expected.status || large.stdout != "$raw END" || large.stderr != expected.stderr { return false }
+    let early = cli_fixture(["dispatch","--provider","claude","--policy-dir",dir.clone(),
+        "--escalate-cmd","/usr/bin/false"],raw,root)?
+    early.status == (std.sys.Exit.Code { code: 1 }) && early.stdout == "" && early.stderr == ""
+}
+
+fn dispatch_errors(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let policy = std.path.join(root,"strict.toml")
+    let args: Vec<str> = ["dispatch","--provider","claude","--policy",policy.clone()]
+    let raw = r#"{"command":"git status"}"#
+    if !blocked(cli_fixture(args,raw,"")?,"policy") { return false }
+    std.sys.write_text(policy,"[[escalate]]\nname='all'\nalways=true")?
+    if !blocked(cli_fixture(args,raw,"")?,"dispatch_no_escalate_cmd") { return false }
+    if !blocked(cli_fixture(args,"{","")?,"event") { return false }
+    for exe in [std.path.join(root,"absent"),policy.clone()] {
+        let broken = args.clone()
+        broken.push("--escalate-cmd")
+        broken.push(exe.clone())
+        if !blocked(cli_fixture(broken,raw,"")?,"dispatch_escalate_failed") { return false }
+    }
+    std.sys.write_text(policy,"[[escalate]]\nname='empty'")?
+    blocked(cli_fixture(args,raw,"")?,"policy")
+}
+
+fn dispatch_diagnostics(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let policy = std.path.join(root,"diagnostics.toml")
+    let body = "[[escalate]]\nname='change'\nmatch_tools=['Edit']\n[[test]]\ntool='Edit'\nfile='doc'\nexpect='escalate'\nexpect_rule='change'"
+    std.sys.write_text(policy,body)?
+    let args: Vec<str> = ["explain","--tool","Edit","--file","doc","--policy",policy.clone()]
+    let plain = cli_fixture(args,"","")?
+    if !successful(plain) || !plain.stdout.contains("escalate=true escalate_rule=change") { return false }
+    args.push("--json")
+    let json = cli_fixture(args,"","")?
+    if !successful(json) || !json.stdout.contains("\"escalate\":true") || !json.stdout.contains("\"escalate_rule\":\"change\"") { return false }
+    let test_args: Vec<str> = ["test-policy",policy.clone(),"--json"]
+    let tests = cli_fixture(test_args,"","")?
+    if !successful(tests) || !tests.stdout.contains("\"escalate\":1") { return false }
+    std.sys.write_text(policy,body.replace("expect_rule='change'","expect_rule='other'"))?
+    let failed = cli_fixture(test_args,"","")?
+    if failed.status != (std.sys.Exit.Code { code: 1 }) || !failed.stdout.contains("\"regressions\":1") { return false }
+    for flag in ["--help","-h"] {
+        let help = cli_fixture(["dispatch",flag.clone()],"","")?
+        if !successful(help) || !help.stdout.contains("bguard dispatch --provider claude") { return false }
+    }
+    true
+}

@@ -226,3 +226,132 @@ action="allow""#)?
         }
     }
 }
+
+test "dispatch rejects malformed escalation schema and duplicate names" {
+    for s in ["", "always=false", "always='yes'", "always=true\nalways=false", "name='second'",
+        "match_path_globs=[]", "match_commands='git'", "match_tools=[false]", "match_substrings=['']",
+        "if_env_set='KEY=bad'", "if_env_equals=['X']", "if_dir_nonempty=1", "unknown=true",
+        "always=true\n[[escalate]]\nname='one'\nalways=true"] {
+        assert (try policy_text("[[escalate]]\nname='one'\n$s")).is_err()
+    }
+    assert (try policy_text("[[escalate]]\nalways=true")).is_err()
+    assert (try policy_text("[[escalate]]\nname=' '\nalways=true")).is_err()
+    let o = options(["dispatch","--provider","claude","--escalate-arg","","--escalate-arg","--help"])?
+    assert o.escalate_args.len() == 2 && o.escalate_args[0] == "" && o.escalate_args[1] == "--help"
+    assert (try options(["dispatch","--provider","cursor"])).is_err()
+    assert (try options(["dispatch","--provider","claude","--policy","a","--policy","b"])).is_err()
+}
+
+test "dispatch selects first matching fragment and rejects duplicate names across files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bguard")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.join("base.toml")?
+        let dir = tmp.join("policies")?
+        std.sys.Fs.make_dir_all(dir)?
+        let first = "[[escalate]]\nname='first'\nmatch_tools=[]"
+        std.sys.write_text(base,"[[escalate]]\nname='base'\nmatch_tools=['Edit']")?
+        std.sys.write_text(tmp.join("policies/z.toml")?,"[[escalate]]\nname='last'\nalways=true")?
+        std.sys.write_text(tmp.join("policies/a.toml")?,first)?
+        let p = load_policies(base,dir)?
+        assert route(ToolEvent { command: "ls" },p).escalate_rule == "first"
+        assert route(ToolEvent { file_path: "notes", tool_name: "Edit" },p).escalate_rule == "base"
+        std.sys.write_text(base,first)?
+        assert (try load_policies(base,dir)).is_err()
+    }
+}
+
+test "dispatch combines selectors and recognizes qualified MCP names" {
+    provide { std.sys.Host } {
+        let p = policy_text(r#"[[escalate]]
+name="change"
+match_tools=["mcp__*","Ed?t"]
+match_path_globs=["config/**","**/.git/**"]
+match_substrings=["item"]
+[[escalate]]
+name="publish"
+match_commands=["git push*","echo * && ls"]
+"#)?
+        let e = normalize(r#"{"tool_name":"mcp__demo__read_file","tool_input":{"path":"config/item"}}"#,"claude")?
+        assert route(e,p).escalate_rule == "change"
+        let named = policy_text("[[test]]\ntool='mcp__demo__read_file'\nfile='config/item'\nexpect='escalate'")?
+        assert named.cases[0].tool_name == e.tool_name && named.cases[0].qualified_tool == e.qualified_tool
+        let edit = ToolEvent { tool_name: "Edit", cwd: std.sys.Fs.resolve(".")?, file_path: "" }
+        edit.file_path = std.path.join(edit.cwd,"config/item.txt")
+        assert route(edit,p).escalate
+        edit.file_path = ".git/item"
+        assert route(edit,p).escalate
+        edit.file_path = "config/miss"
+        assert !route(edit,p).escalate
+        edit.file_path = "lib/item"
+        assert !route(edit,p).escalate
+        edit.file_path = "config/item"
+        edit.tool_name = "Read"
+        assert !route(edit,p).escalate
+        for cmd in ["echo ok && git 'push' origin main","echo ok && ls"] {
+            assert route(ToolEvent { command: cmd.clone() },p).escalate_rule == "publish"
+        }
+        assert !route(ToolEvent { command: "git push -f" },p).escalate
+        assert text_glob("a*?z","aøz") && !text_glob("a?z","aøøz")
+    }
+}
+
+test "dispatch samples every marker and environment condition" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bguard")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let p = policy_text(r#"[[escalate]]
+name="active"
+if_file_exists="~/lock"
+if_dir_nonempty="sessions"
+if_env_set="READY"
+if_env_equals=["MODE","strict"]
+"#)?
+        let e = ToolEvent { cwd: tmp.path().clone(), command: "pwd" }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("HOME",e.cwd)
+            std.sys.Env.TestControl.set("READY","yes")
+            std.sys.Env.TestControl.set("MODE","strict")
+            assert !route(e,p).escalate
+            std.sys.write_text(std.path.join(e.cwd,"lock"),"")?
+            std.sys.Fs.make_dir_all(std.path.join(e.cwd,"sessions"))?
+            assert !route(e,p).escalate
+            std.sys.write_text(std.path.join(e.cwd,"sessions/.open"),"")?
+            assert route(e,p).escalate
+            std.sys.Env.TestControl.set("READY","")
+            assert !route(e,p).escalate
+            std.sys.Env.TestControl.set("READY","yes")
+            std.sys.Env.TestControl.set("MODE","normal")
+            assert !route(e,p).escalate
+            std.sys.Env.TestControl.set("MODE","strict")
+            std.sys.Fs.remove(std.path.join(e.cwd,"lock"))?
+            assert !route(e,p).escalate
+        }
+    }
+}
+
+test "dispatch bounds raw input before reading policy and denies invalid bytes" {
+    provide { std.sys.Host } {
+        let raw = "{\"command\":\"ls\"}"
+        let pad = " "
+        while pad.len() < 1048576 { pad = "$pad$pad" }
+        raw.push(pad[raw.len()..])
+        let o = options(["dispatch","--provider","claude","--policy","example.toml"])?
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.CaptureControl.feed_text(raw)
+            assert dispatch(o) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "{}\n"
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.CaptureControl.feed([255u8])
+            assert dispatch(o) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("\"deny_code\":\"event\"")
+        }
+        provide { std.sys.Stdio.Capture } {
+            o.policy = "missing.toml"
+            std.sys.Stdio.CaptureControl.feed_text("$raw ")
+            assert dispatch(o) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("\"deny_code\":\"event\"")
+        }
+    }
+}

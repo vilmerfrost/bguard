@@ -2,6 +2,7 @@ namespace bguard
 
 struct Options {
     mode: str, provider: str = "auto", policy: str = "", policy_dir: str = "", cmd: str = "", file: str = "",
+    tool: str = "", escalate_cmd: str = "", escalate_args: Vec<str> = [],
     audit: str = "", log: str = "", json: bool = false, stream: bool = false,
 }
 
@@ -10,7 +11,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
     let o = Options { mode: a[0].clone() }
     let i: u64 = 1
     if o.mode == "torture-check" && a.len() == 2 && a[1] == "--all" { return o }
-    if !one(o.mode, ["check","hook","explain","replay","test-policy"]) { fail Invalid {} }
+    if !one(o.mode, ["check","hook","dispatch","explain","replay","test-policy"]) { fail Invalid {} }
     if o.mode == "test-policy" && i < a.len() && !a[i].starts_with("-") {
         if a[i].trim() == "" { fail Invalid {} }
         o.policy = a[i].clone()
@@ -19,23 +20,31 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
     let seen = Set.new<str>()
     while i < a.len() {
         let k = a[i]
+        if o.mode == "dispatch" && k == "--escalate-arg" {
+            if i + 1 >= a.len() { fail Invalid {} }
+            o.escalate_args.push(a[i + 1].clone())
+            i += 2
+            continue
+        }
         if !seen.insert(k.clone()) { fail Invalid {} }
         i += 1
-        if k == "--json" { o.json = true; continue }
+        if k == "--json" && o.mode != "dispatch" { o.json = true; continue }
         if k == "--stream" && o.mode == "check" { o.stream = true; continue }
-        if i >= a.len() || a[i].trim() == "" { fail Invalid {} }
+        if i >= a.len() || (a[i].trim() == "" && !(o.mode == "dispatch" && k == "--escalate-cmd")) { fail Invalid {} }
         let v = a[i]
         i += 1
-        if k == "--provider" && one(o.mode, ["check","hook","replay"]) && valid_provider(v) { o.provider = v.clone() }
+        if k == "--provider" && one(o.mode, ["check","hook","dispatch","replay"]) && valid_provider(v) { o.provider = v.clone() }
         else if k == "--policy" && o.mode != "test-policy" { o.policy = v.clone() }
         else if k == "--policy-dir" { o.policy_dir = v.clone() }
+        else if k == "--escalate-cmd" && o.mode == "dispatch" { o.escalate_cmd = v.clone() }
+        else if k == "--tool" && o.mode == "explain" { o.tool = v.clone() }
         else if k == "--cmd" && o.mode == "explain" { o.cmd = v.clone() }
         else if k == "--file" && o.mode == "explain" { o.file = v.clone() }
-        else if k == "--audit" && one(o.mode, ["check","hook"]) { o.audit = v.clone() }
+        else if k == "--audit" && one(o.mode, ["check","hook","dispatch"]) { o.audit = v.clone() }
         else if k == "--log" && o.mode == "replay" { o.log = v.clone() }
         else { fail Invalid {} }
     }
-    if o.mode == "hook" && o.provider != "claude" { fail Invalid {} }
+    if one(o.mode,["hook","dispatch"]) && o.provider != "claude" { fail Invalid {} }
     if o.mode == "replay" && o.log == "" { fail Invalid {} }
     if one(o.mode, ["replay","test-policy"]) && o.policy == "" && o.policy_dir == "" { fail Invalid {} }
     if o.mode == "explain" && o.cmd == "" && o.file == "" { fail Invalid {} }
@@ -102,9 +111,9 @@ fn format_response(v: Verdict, provider: str, diagnostic: bool) -> str {
 }
 
 fn emit(v: Verdict, provider: str, mode: str) -> u8 needs { std.sys.Stdio } {
-    let line = format_response(v,provider,mode == "check")
+    let line = format_response(v,provider,mode == "check" || mode == "dispatch")
     let sent = try std.sys.Stdio.write_out("$line\n")
-    if !sent.is_ok() || (mode != "hook" && v.action != "allow") {
+    if !sent.is_ok() || (!one(mode,["hook","dispatch"]) && v.action != "allow") {
         std.sys.Stdio.eprintln("bguard blocked operation (${v.rule})")
         return 2
     }
@@ -150,22 +159,27 @@ fn stream(o: Options, p: Policy) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
 @derive(std.Json,Copy)
 struct Counts {
     total: u64 = 0, allow: u64 = 0, deny: u64 = 0, defer_count: u64 = 0,
-    regressions: u64 = 0, invalid: u64 = 0, elapsed_ns: u64 = 0,
+    escalate: u64 = 0, regressions: u64 = 0, invalid: u64 = 0, elapsed_ns: u64 = 0,
 }
 
 fn tally(mut n: Counts, v: Verdict, expected: str) {
     n.total += 1
-    if v.action == "allow" { n.allow += 1 }
+    if v.escalate { n.escalate += 1 }
+    else if v.action == "allow" { n.allow += 1 }
     else if v.action == "deny" { n.deny += 1 }
     else { n.defer_count += 1 }
-    if expected != "" && v.action != expected { n.regressions += 1 }
+    if expected != "" && routed_action(v) != expected { n.regressions += 1 }
 }
 
 fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let n = Counts {}
     let start = std.perf.now_ns()
     if o.mode == "test-policy" {
-        for e in p.cases { tally(mut n,evaluate(e,p),e.expected) }
+        for e in p.cases {
+            let v = route(e,p)
+            tally(mut n,v,e.expected)
+            if routed_action(v) == e.expected && e.expect_rule != "" && routed_rule(v) != e.expect_rule { n.regressions += 1 }
+        }
     } else {
         let log = std.sys.Fs.read_text(o.log)?
         for line in log.lines() {
@@ -180,14 +194,53 @@ fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     }
     n.elapsed_ns = std.perf.now_ns() - start
     let report = if o.json { std.json.encode(n).replace("\"defer_count\"","\"defer\"") }
-        else { "total=${n.total} allow=${n.allow} deny=${n.deny} defer=${n.defer_count} invalid=${n.invalid} regressions=${n.regressions} elapsed_ns=${n.elapsed_ns}" }
+        else { "total=${n.total} allow=${n.allow} deny=${n.deny} defer=${n.defer_count} escalate=${n.escalate} invalid=${n.invalid} regressions=${n.regressions} elapsed_ns=${n.elapsed_ns}" }
     std.sys.Stdio.write_out("$report\n")?
     if n.invalid > 0 || n.total == 0 { return 2 }
     if n.regressions > 0 { 1 } else { 0 }
 }
 
-fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+fn dispatch_response(o: Options, v: Verdict) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if o.audit != "" && !audit(o.audit,v) { return emit(deny("audit","unsafe or unwritable audit log"),"claude","dispatch") }
+    emit(v,"claude","dispatch")
+}
+
+fn forward(o: Options, input: std.bytes.Bytes) -> u8 needs { std.sys.Process } fails { Invalid } {
+    let cmd = std.sys.command(o.escalate_cmd)
+    cmd.args = o.escalate_args.clone()
+    // Inherit both output descriptors to preserve arbitrary bytes and avoid
+    // buffering or decoding the child's output. Only stdin needs a pipe.
+    let streams = std.sys.SpawnOptions.piped()
+    streams.stdout = .Inherit
+    streams.stderr = .Inherit
+    let child = std.sys.spawn_io(cmd,streams) ?? { fail Invalid {} }
+    // A hook can exit after reading just the header. EPIPE then belongs to
+    // the child's decision. Still reap it and preserve its exit code.
+    let sent = try { child.write_all(input.view_of())?; true } catch {
+        std.sys.IoError { kind, .. } => kind is .BrokenPipe
+    }
+    if !sent { std.sys.IoChild.abort(move child); fail Invalid {} }
+    let status = std.sys.IoChild.close_exit(move child) ?? { fail Invalid {} }
+    let .Code { code } = status else { fail Invalid {} }
+    code
+}
+
+fn dispatch(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let input = std.sys.Stdio.read_all_bytes(1048576) ?? { return dispatch_response(o,deny("event","oversized or unreadable input")) }
+    let p = load_policies(o.policy,o.policy_dir) ?? { return dispatch_response(o,deny("policy","missing or invalid policy")) }
+    let raw = input.to_str() ?? { return dispatch_response(o,deny("event","invalid input encoding")) }
+    let e = normalize(raw,"claude") ?? { return dispatch_response(o,deny("event","invalid event")) }
+    let v = route(e,p)
+    if !v.escalate { return dispatch_response(o,v) }
+    if o.escalate_cmd == "" { return dispatch_response(o,deny("dispatch_no_escalate_cmd","missing escalation command")) }
+    let record = Verdict { action: "escalate", rule: v.escalate_rule.clone(), reason: "matched escalation policy" }
+    if o.audit != "" && !audit(o.audit,record) { return emit(deny("audit","unsafe or unwritable audit log"),"claude","dispatch") }
+    forward(o,input) ?? { dispatch_response(o,deny("dispatch_escalate_failed","cannot run escalation command")) }
+}
+
+fn run(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     if o.mode == "torture-check" { return torture()? }
+    if o.mode == "dispatch" { return dispatch(o) }
     let p = load_policies(o.policy,o.policy_dir) ?? { return emit(deny("policy","missing or invalid policy"),o.provider,o.mode) }
     if one(o.mode, ["check","hook"]) {
         if o.stream { return stream(o,p)? }
@@ -195,10 +248,12 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails 
         return hook(o,p,input)
     }
     if o.mode == "explain" {
-        let tool = if o.cmd == "" { "file" } else { "shell" }
-        let v = evaluate(ToolEvent { command: o.cmd.clone(), file_path: o.file.clone(), tool_name: tool.clone() },p)
+        let tool = if o.tool != "" { o.tool.clone() } else if o.cmd == "" { "file" } else { "shell" }
+        let e = ToolEvent { command: o.cmd.clone(), file_path: o.file.clone() }
+        set_tool(mut e,tool) ?? { return emit(deny("event","invalid tool name"),"auto","check") }
+        let v = route(e,p)
         let line = if o.json { std.json.encode(v) }
-            else { "${v.action} [${v.rule}] ${v.reason}\ncommands ${std.json.encode(v.commands)}" }
+            else { "${v.action} [${v.rule}] ${v.reason}\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.json.encode(v.commands)}" }
         std.sys.Stdio.write_out("$line\n")?
         return if v.action == "allow" { 0 } else { 2 }
     }
@@ -207,26 +262,29 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails 
 
 fn is_help_request(a: Vec<str>) -> bool {
     if a.len() == 1 && (a[0] == "--help" || a[0] == "-h") { return true }
-    a.len() == 2 && one(a[0], ["check","hook","explain","replay","test-policy","torture-check"])
+    a.len() == 2 && one(a[0], ["check","hook","dispatch","explain","replay","test-policy","torture-check"])
         && (a[1] == "--help" || a[1] == "-h")
 }
 
 fn usage_text() -> str {
-    "bguard hook --provider claude [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl]\nbguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]\nbguard explain [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]\nbguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]\nbguard test-policy [FILE] [--policy-dir DIR] [--json]\nbguard torture-check --all\nbguard --version\nProviders: auto claude codex antigravity muse droid cursor mcp\n"
+    "bguard hook --provider claude [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl]\nbguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]\nbguard dispatch --provider claude [--policy FILE] [--policy-dir DIR] [--escalate-cmd PATH] [--escalate-arg ARG ...] [--audit LOG.jsonl]\nbguard explain [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]\nbguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]\nbguard test-policy [FILE] [--policy-dir DIR] [--json]\nbguard torture-check --all\nbguard --version\nProviders: auto claude codex antigravity muse droid cursor mcp\n"
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let a = std.os.args()
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 2.1.0\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 2.2.0\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {
             std.sys.Stdio.write_out(usage_text()) ?? { return 2 }
             return 0
         }
-        let o = options(a) ?? { return emit(deny("usage","invalid arguments"),"auto","check") }
+        let o = options(a) ?? {
+            if !a.is_empty() && a[0] == "dispatch" { return emit(deny("usage","invalid arguments"),"claude","dispatch") }
+            return emit(deny("usage","invalid arguments"),"auto","check")
+        }
         run(o) ?? { emit(deny("io","operation failed"),o.provider,o.mode) }
     }
 }

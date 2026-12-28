@@ -9,7 +9,7 @@ pub struct ToolEvent {
     file_path: str = "",
     cwd: str = ".",
     args_json: str = "{}",
-    expected: str = "",
+    expected: str = "", expect_rule: str = "", qualified_tool: str = "",
 }
 
 fn one(s: str, choices: [str]) -> bool {
@@ -88,16 +88,22 @@ fn command_value(raw: str) -> str fails { std.json.Bad, Invalid } {
     std.text.join(words, " ")
 }
 
+// Share the provider's short name with firewall selectors. Dispatch can
+// additionally match the original qualified name, including in diagnostics.
+fn set_tool(mut e: ToolEvent, name: str) fails { Invalid } {
+    if name.starts_with("mcp__") {
+        let parts = name.split("__")
+        if parts.len() != 3 || parts[1] == "" || parts[2] == "" { fail Invalid {} }
+        e.qualified_tool = name.clone()
+        e.tool_name = parts[2].clone()
+    } else { e.tool_name = name.clone() }
+}
+
 fn envelope(raw: str, mut e: ToolEvent, depth: u64) fails { Invalid, std.json.Bad } {
     if depth > 5 { fail Invalid {} }
     let m = object_fields(raw)?
     let name = string_value(pick(m, ["tool_name","toolName","ToolName","tool","name"])?)?
-    if name.starts_with("mcp__") {
-        let parts = name.split("__")
-        if parts.len() != 3 || parts[1] == "" || parts[2] == "" { fail Invalid {} }
-        if e.provider == "auto" { e.provider = "mcp" }
-        name = parts[2].clone()
-    }
+    if name.starts_with("mcp__") && e.provider == "auto" { e.provider = "mcp" }
     let cwd = string_value(pick(m, ["cwd","Cwd","WorkingDirectory","working_directory","workdir"])?)?
     let provider = string_value(pick(m, ["provider"])?)?
     if provider != "" {
@@ -127,7 +133,7 @@ fn envelope(raw: str, mut e: ToolEvent, depth: u64) fails { Invalid, std.json.Ba
     }
     if name != "" {
         if depth > 0 && !one(e.tool_name, ["shell","call_mcp_tool","tools/call"]) { fail Invalid {} }
-        e.tool_name = name.clone()
+        set_tool(mut e,name)?
     }
     let nested = pick(m, ["tool_input","toolInput","input","args","arguments","Arguments","params","parameters","tool_args"])?
     let cmd = pick(m, ["command","cmd","argv","CommandLine","commandLine","script"])?

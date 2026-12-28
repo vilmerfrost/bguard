@@ -1,4 +1,4 @@
-# bguard v2.1.0 maintenance
+# bguard v2.2.0 maintenance
 
 Rule #1 is to run `blood guide` before editing Blood code. Read `blood guide std`, `blood guide packages`, `blood guide ffi` and `blood guide list`. Inspect the symbols with `blood show` and `blood map --hotspots`.
 
@@ -6,7 +6,9 @@ Use Blood 0.0.25 only. Keep the implementation and tests 0% Python. Never execut
 
 Preserve the pinned bsafe revision and the local dependency setup in README.md. Do not edit the dependency checkout. Do not put personal paths or private names in source, docs or fixtures. Keep this repository local. Update the relevant documentation with each change.
 
-Keep the two exit contracts separate. `check` exits 2 on a block. `hook --provider claude` exits 0 after writing a native deny decision. Claude and Cursor allows must remain `{}`. Test policy files before sorted directory fragments. Reject malformed files, duplicate IDs and links. Keep marker and environment predicates free of subprocesses. Preserve the bsafe fence and hard command blocks before policy allows. Keep denial codes in diagnostic and audit JSON.
+Keep the CLI exit contracts separate. `check` exits 2 on a block. `hook --provider claude` exits 0 after writing a native deny decision. Claude and Cursor allows must remain `{}`. Test policy files before sorted directory fragments. Reject malformed files, duplicate IDs and links. Keep marker and environment predicates free of subprocesses. Preserve the bsafe fence and hard command blocks before policy allows. Keep denial codes in diagnostic and audit JSON.
+
+For `dispatch --provider claude`, read up to 1 MiB before loading policy. Run the firewall first. Emit a native deny on a block or error and `{}` on an unmatched allow. Neither may start a child. Only the first matching `[[escalate]]` can start the configured command. Use direct argv, forward the original stdin and both output streams unchanged, and preserve the exit code. Keep `explain --tool` and `test-policy` on the same routing logic without launching a hook.
 
 Run the following commands directly from this checkout.
 
@@ -21,4 +23,4 @@ blood build --release -o ./bguard
 bsynth scan --repo . --json
 ```
 
-Require zero lint findings, 34/34 unit tests, 23/23 torture checks (including hook abstention, positional gh verbs, 60 developer commands, trusted extensions, external program flags, directory loading, tool and path rules, predicates, denial codes and direct Claude decisions), no policy regressions and zero scan hazards. Repeat the functional gates on macOS and Linux. Use synthetic data for tests and keep the distinction between fixture parity and live provider integration explicit.
+Require zero lint findings, 41/41 unit tests, 28/28 torture checks (including hook abstention, positional gh verbs, 60 developer commands, trusted extensions, external program flags, directory loading, tool and path rules, predicates, denial codes, direct Claude decisions, dispatch sentinels, byte forwarding, failed launches and routing diagnostics), no policy regressions and zero scan hazards. Repeat the functional gates on macOS and Linux. Use synthetic data for tests and keep the distinction between fixture parity and live provider integration explicit.

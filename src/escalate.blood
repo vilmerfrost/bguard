@@ -1,0 +1,122 @@
+namespace bguard
+
+// Tool names and command lines are case-sensitive. Unlike path globs, a star
+// can span slash characters. Retry only the last star, on character boundaries.
+fn text_glob(pattern: str, value: str) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let retry: u64 = 0
+    let start: u64 = 0
+    while j < value.len() {
+        if i < pattern.len() && pattern.byte(i) == '*' {
+            i += 1
+            if i == pattern.len() { return true }
+            retry = i
+            start = j
+        } else if i < pattern.len() && pattern.byte(i) == '?' && value.is_char_boundary(j) {
+            i += 1
+            j += std.text.decode_char(value,j).len
+        } else if i < pattern.len() && pattern.byte(i) == value.byte(j) {
+            i += 1
+            j += 1
+        } else if retry > 0 {
+            start += std.text.decode_char(value,start).len
+            j = start
+            i = retry
+        } else { return false }
+    }
+    while i < pattern.len() && pattern.byte(i) == '*' { i += 1 }
+    i == pattern.len()
+}
+
+fn any_text(patterns: Vec<str>, value: str) -> bool {
+    if value == "" { return false }
+    for pattern in patterns { if text_glob(pattern,value) { return true } }
+    false
+}
+
+fn escalation_selectors(r: Escalation, e: ToolEvent, commands: Vec<Command>) -> bool needs { std.sys.Fs } fails { Invalid } {
+    if !r.tools.is_empty() && !any_text(r.tools,e.tool_name) && !any_text(r.tools,e.qualified_tool) { return false }
+    if !r.substrings.is_empty() {
+        let found = for s in r.substrings { if e.command.contains(s) || e.file_path.contains(s) { break true } } else { false }
+        if !found { return false }
+    }
+    if !r.paths.is_empty() {
+        if e.file_path == "" { return false }
+        let rel = std.path.normalize(e.file_path)
+        if rel.starts_with("/") {
+            let base = if e.cwd.starts_with("/") { e.cwd.clone() } else { std.sys.Fs.resolve(e.cwd) ?? { fail Invalid {} } }
+            rel = std.path.relative(base,rel)
+        }
+        let found = for pattern in r.paths {
+            if glob_matches(pattern,e.file_path) || glob_matches(pattern,rel) { break true }
+        } else { false }
+        if !found { return false }
+    }
+    if !r.commands.is_empty() && !any_text(r.commands,e.command) {
+        for c in commands {
+            if any_text(r.commands,std.text.join(c.argv," ")) { return true }
+        }
+        return false
+    }
+    true
+}
+
+fn marker_path(path: str, cwd: str) -> str needs { std.sys.Env } fails { Invalid } {
+    if path.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? { fail Invalid {} }
+        if !home.starts_with("/") { fail Invalid {} }
+        return std.path.join(home,path[2..].clone())
+    }
+    std.path.join(cwd,path)
+}
+
+fn marker_matches(path: str, directory: bool) -> bool needs { std.sys.Fs } fails { Invalid } {
+    let st = try {
+        if directory { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } else { std.sys.Fs.stat(path)? }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => fail Invalid {}
+    }
+    if !directory { return true }
+    if !(st.kind is .Dir) { return false }
+    let listing = std.sys.Fs.list_lossless(path) ?? { fail Invalid {} }
+    !listing.entries.is_empty() || !listing.invalid.is_empty()
+}
+
+fn escalation_matches(r: Escalation, e: ToolEvent, commands: Vec<Command>) -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    if r.always { return true }
+    if !escalation_selectors(r,e,commands)? { return false }
+    if r.env != "" && (std.sys.Env.var(r.env) ?? "") == "" { return false }
+    if !r.equals.is_empty() {
+        let value = std.sys.Env.var(r.equals[0]) ?? { return false }
+        if value != r.equals[1] { return false }
+    }
+    if r.file != "" && !marker_matches(marker_path(r.file,e.cwd)?,false)? { return false }
+    if r.dir != "" && !marker_matches(marker_path(r.dir,e.cwd)?,true)? { return false }
+    true
+}
+
+// Keep the firewall verdict for explain. Only dispatch, explain and inline
+// policy cases probe escalation conditions. No diagnostic ever runs a child.
+fn route(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+    let v = evaluate(e,p)
+    if v.action != "allow" { return v }
+    for r in p.escalations {
+        let hit = escalation_matches(r,e,v.commands) ?? { return deny("predicate","cannot inspect escalation condition") }
+        if hit {
+            v.escalate = true
+            v.escalate_rule = r.name.clone()
+            break
+        }
+    }
+    v
+}
+
+fn routed_action(v: Verdict) -> str {
+    if v.escalate { "escalate" } else { v.action.clone() }
+}
+
+fn routed_rule(v: Verdict) -> str {
+    if v.escalate { v.escalate_rule.clone() } else { v.rule.clone() }
+}

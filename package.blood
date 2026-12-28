@@ -1,6 +1,6 @@
 Package {
     name: "bguard"
-    version: "2.1.0"
+    version: "2.2.0"
     entry: "bguard.main"
     deps: [
         Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }, caps: [.Fs] }

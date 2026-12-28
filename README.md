@@ -1,4 +1,4 @@
-# bguard v2.1.0
+# bguard v2.2.0
 
 A local PreToolUse command and intent firewall for macOS and Linux. The CLI, parsers, rules, fixtures and tests use Blood 0.0.25, with 0% Python. bguard never executes an event.
 
@@ -6,7 +6,7 @@ A local PreToolUse command and intent firewall for macOS and Linux. The CLI, par
 
 ## Build
 
-Install Blood 0.0.25. `package.lock` pins [`bsafe`](https://github.com/vilmerfrost/bsafe) with only the `.Fs` capability and the compiler's `toml` package:
+Install Blood 0.0.25. `package.lock` pins `bsafe` with only the `.Fs` capability and the compiler's `toml` package:
 
 ```sh
 blood pkg fetch
@@ -41,6 +41,44 @@ Point a command hook in `settings.json` at the release binary. This example uses
 
 The native reason starts with the denial code. For a separate `deny_code` field, use `--audit FILE.jsonl`, `check` or `explain --json`. Keep audit files outside the policy directory and workspace. The hook never grants permission on behalf of the host.
 
+## Dispatch selected calls to a second hook
+
+Use `dispatch` for Claude PreToolUse events when a second hook only needs to see some calls. Configure a trusted executable and policy outside the writable workspace.
+
+```sh
+printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' |
+  ./bguard dispatch --provider claude --policy example.toml \
+    --escalate-cmd /usr/local/bin/fallback-hook --escalate-arg --strict
+./bguard explain --tool Edit --file config/settings.toml --policy example.toml --json
+```
+
+Dispatch reads at most 1,048,576 bytes, then loads policy and evaluates the normal firewall. An invalid event, policy error, audit failure, denial or deferral returns a Claude deny and exit 0. An allowed event with no matching escalation prints `{}` and exits 0. Both paths run entirely in Blood without starting a child.
+
+Only the first matching `[[escalate]]` launches the fallback. Each `--escalate-arg` supplies one literal argument in order. The command runs directly with the inherited environment and the original stdin bytes. Its stdout, stderr and exit code pass through unchanged. The fallback must implement the host's decision contract. A match without a command returns a deny with `dispatch_no_escalate_cmd`. A launch failure returns a deny with `dispatch_escalate_failed`. Both exit 0. Use `--audit FILE.jsonl` for the local decision. An escalation records the selected rule before launch. A failed launch adds a denial.
+
+```toml
+[[escalate]]
+name = "strict-publish"
+match_tools = ["Bash"]
+match_commands = ["git push*", "gh *"]
+if_env_equals = ["GUARD_MODE", "strict"]
+```
+
+Each table needs a nonempty unique `name` and at least one condition. All specified conditions must match. Within each matcher array, any entry can match. Use separate tables for alternatives. Setting `always = true` makes a rule unconditional after the firewall allows the event. Unknown or duplicate keys invalidate the policy.
+
+| Condition | When it matches |
+| --- | --- |
+| `match_tools` | Exact name or case-sensitive glob, including qualified names such as `mcp__*` for supported tools. An empty array matches any tool. |
+| `match_path_globs` | A bsafe glob matches the file path as supplied or normalized relative to the event directory. |
+| `match_commands` | A case-sensitive glob matches the raw command or one parsed command with its arguments joined by spaces. Tool and command globs support `*` and `?`. |
+| `match_substrings` | A literal occurs in the command or file path. |
+| `if_file_exists` | The path has an entry, including a symlink. |
+| `if_dir_nonempty` | The directory contains at least one entry, including hidden files. |
+| `if_env_set` | The variable exists and has a nonempty value. |
+| `if_env_equals` | The two strings give an environment name and its exact expected value. Unset differs from empty. |
+
+Both filesystem conditions expand `~/` using `HOME` and resolve relative names from the event's `cwd`. Missing markers do not match. Probe errors block dispatch. The existing `hook`, `check` and `replay` commands evaluate the firewall alone.
+
 ## Run
 
 ```sh
@@ -58,7 +96,7 @@ printf '%s\n' '{"command":"git status","expected":"allow"}' > events.jsonl
 * `check` reads one UTF-8 JSON object from stdin. It always emits JSON. Only an internal `allow` exits 0. For Claude Code and Cursor this means passthrough. A deny, defer, bad option, invalid policy, unreadable input or unsafe audit destination exits 2. `--json` is optional here.
 * `check --stream` keeps one process open. Send exactly one JSON object per line, terminated by LF. Read one decision before dispatching that event. A truncated final line is denied. Exit 2 at EOF indicates at least one blocked record. The process loads policy once. Restart it after editing policy. A stream client must enforce every response independently.
 * `check --audit FILE.jsonl` appends the action, rule, denial code and reason under a nonblocking lock. It refuses final symlinks, nonregular files, multiple hard links and redirected parent directories. Use a private, canonical, trusted directory. File creation requests mode 0600. Reasons come from policy, so keep them public. Receipts omit raw event data and cannot serve as replay input.
-* `explain` accepts `--cmd`, `--file` or both. Add `--json` for the command list with nesting depth, wrappers, assignments, redirections and operators. The trace can disclose arguments. Keep it local. Syntax errors return a deny with no partial parse.
+* `explain` accepts `--cmd`, `--file` or both. Add `--tool NAME` to select the tool. Text and JSON include `escalate` and `escalate_rule` alongside the firewall decision. Add `--json` for the command list with nesting depth, wrappers, assignments, redirections and operators. The trace can disclose arguments. Keep it local. Syntax errors return a deny with no partial parse.
 * `replay` reads a trusted JSONL file into memory. Each line contains a provider event with optional `expected` set to `allow`, `deny` or `defer`. Blank lines are ignored. Invalid records count as invalid and denied. The output includes counts, mismatches and elapsed nanoseconds including log I/O. Use bounded files. Both replay and `test-policy` exit 0 on success, 1 on mismatches and 2 for invalid input or an empty run.
 
 ## Hook formats
@@ -75,7 +113,7 @@ Prefer an explicit `--provider` when the host is known. The default `auto` uses 
 | [Cursor](https://cursor.com/docs/agent/hooks) | `preToolUse` with `tool_input`, or `beforeShellExecution` with `command` | `{}` on passthrough, `permission: "deny"` with `user_message` and `agent_message` on block |
 | MCP | `tools/call` params, `mcp__server__tool` or `call_mcp_tool` with ServerName, ToolName and Arguments | action, rule and reason |
 
-For Claude Code and Cursor, a successful check prints `{}` and exits 0. This leaves approval to the host, including for `git push origin main` and edits to Git hooks or agent settings. Even a matching local `allow` rule emits no permission grant. Whether the host prompts depends on its own settings. With `check`, both `deny` and `defer` block the live call and exit 2. The direct Claude `hook` mode uses exit 0 for a delivered decision. A host may use stderr for exit 2. The internal actions in audit records, replay, policy tests and `explain` stay unchanged.
+For Claude Code and Cursor, a successful check prints `{}` and exits 0. This leaves approval to the host, including for `git push origin main` and edits to Git hooks or agent settings. Even a matching local `allow` rule emits no permission grant. Whether the host prompts depends on its own settings. With `check`, both `deny` and `defer` block the live call and exit 2. The direct Claude `hook` mode uses exit 0 for a delivered decision. A host may use stderr for exit 2. Firewall decisions remain visible in replay and `explain`. Dispatch audit records and policy tests also distinguish escalation.
 
 These are local adapter contracts tested with fixtures. The build does not install hooks or verify a live client. MCP requires a host that enforces the decision before invoking a tool. For generic output, require an explicit `action` of `allow` and exit 0. A deferred live operation is blocked. The Codex and Droid adapters still emit explicit native permissions. Configure independent approvals for them.
 
@@ -85,7 +123,7 @@ The JSON parser checks the entire document, including nested metadata, and compa
 
 With neither policy flag the CLI uses `bguard.toml` in its process working directory when present. Otherwise it uses the built-ins. Prefer an explicit, trusted `--policy FILE` outside the agent's writable tree. Missing explicit files, symlinks, invalid TOML, unknown fields, duplicate rule IDs and files larger than 1 MiB fail closed.
 
-Use `--policy-dir DIR` to read top-level `*.toml` files in lexicographic filename order. If you also pass `--policy FILE`, its rules and tests come first, regardless of flag order. A directory alone skips automatic `bguard.toml` discovery. An empty directory adds no rules. `test-policy [FILE] --policy-dir DIR` runs the combined examples. A missing or unreadable directory, a symlink entry (even if internal), an invalid filename encoding, a nonregular TOML file or any invalid fragment blocks loading. Files in the directory use the pinned bsafe reader. The combined policy permits up to 1024 rules and 1024 tests.
+Use `--policy-dir DIR` to read top-level `*.toml` files in lexicographic filename order. If you also pass `--policy FILE`, its rules and tests come first, regardless of flag order. A directory alone skips automatic `bguard.toml` discovery. An empty directory adds no rules. `test-policy [FILE] --policy-dir DIR` runs the combined examples. A missing or unreadable directory, a symlink entry (even if internal), an invalid filename encoding, a nonregular TOML file or any invalid fragment blocks loading. Files in the directory use the pinned bsafe reader. The combined policy permits up to 1024 firewall rules, 1024 escalation rules and 1024 tests. Rule IDs and escalation names share a namespace.
 
 The shell parser supports a conservative subset of POSIX, Bash and zsh. It handles quoted word fragments, escapes, ANSI-C hex and octal, assignments, lists, pipelines, groups, file redirections, descriptor duplication and closing (`2>&1`, `<&0`, `2>&-`), simple heredocs, command substitutions and common wrapper options. It recursively parses literal shell scripts and eval arguments. Runtime substitutions and xargs have unknown output, so the consuming command is blocked. Unsupported forms include shell functions, control flow, parameter expansion, glob expansion, comments, multiple heredocs and some flag combinations. The parser caps shell text at 64 KiB and nesting at 16. A complete shell interpreter would accept more inputs.
 
@@ -116,13 +154,17 @@ Relative markers use the event's `cwd`, which defaults to the process directory.
 
 Set `deny_code = "protected-path"` to identify a denial or deferral independently of the human-readable `reason`. The default code is the rule ID. At equal severity the first matching rule wins. Hard denials always take priority, including when an allow rule has conditions.
 
-Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and an `expect` action. Tests use the same evaluator as live checks.
+Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and an `expect` action. The singular forms `[[rule]]` and `[[test]]` also work. Use `expect = "escalate"` to check an allowed call that needs the fallback. Add `expect_rule = "review-config"` to check the selected name. Both `test-policy` and `explain` evaluate conditions without launching the fallback.
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 23/23 torture gate includes 188 denial cases, mixed quoting, compound commands, strict JSON, invalid policies, unknown syntax, disposable symlink fixtures, audit-file integrity, over 1000 one-byte mutations, benign cases, seven provider envelopes, Claude Code and Cursor passthrough, positional gh parsing, 60 everyday commands, policy extensions, external program flags, sorted policy loading, tool and path selectors, marker files, environment conditions, denial codes and the direct Claude hook contract. Mutation seeds retain an independent sensitive operand so a changed filename alone cannot invalidate the expected denial. Passing these finite tests cannot prove universal coverage.
+Run the commands in [AGENTS.md](AGENTS.md). The 28/28 torture gate includes 188 denial cases, mixed quoting, compound commands, strict JSON, invalid policies, unknown syntax, disposable symlink fixtures, audit-file integrity, over 1000 one-byte mutations, benign cases, seven provider envelopes, Claude Code and Cursor passthrough, positional gh parsing, 60 everyday commands, policy extensions, external program flags, sorted policy loading, tool and path selectors, marker files, environment conditions, denial codes, the direct Claude hook contract and five dispatch checks. The latter use sentinel files, direct child comparisons, 1 MiB events, failed launches and diagnostic commands. Mutation seeds retain an independent sensitive operand so a changed filename alone cannot invalidate the expected denial. Passing these finite tests cannot prove universal coverage.
 
 ### Example release measurements
+
+For v2.2.0, 50 fresh `dispatch --provider claude --policy example.toml --escalate-cmd /bin/cat` processes measured **1.341 ms median on macOS arm64** and **0.771 ms on Linux x86_64**. A Blood harness timed each process from spawn through exit with a piped Claude Bash event for `git status`. Each run returned exactly `{}` followed by LF, exit 0 and empty stderr.
+
+### Earlier hook and stream measurements
 
 Each run sent a Claude Bash event for `git status` in the package checkout. The policy directory contained one matching rule with all four predicates. The cold column measures 101 separate `hook` processes, including startup and exit. The stream column measures 1001 sequential pipe round trips through `check --stream`. Both columns show medians. The last column shows average time per event for 10,000 pipelined records in batches of 100.
 

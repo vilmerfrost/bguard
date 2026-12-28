@@ -154,21 +154,28 @@ fn parity() -> bool needs { std.sys.Fs, std.sys.Env } {
     true
 }
 
-fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("bguard")?
     let checks: Option<(bool,bool,bool)> = try file_cases(dir.path())
     let modules = directory_cases(dir.path()) ?? false
     let paths = path_cases(dir.path()) ?? false
     let markers = file_conditions(dir.path()) ?? false
+    let clean = sentinel_case(dir.path(),false) ?? false
+    let blocked_calls = sentinel_case(dir.path(),true) ?? false
+    let forwarded = forwarding_case(dir.path()) ?? false
+    let errors = dispatch_errors(dir.path()) ?? false
+    let diagnostics = dispatch_diagnostics(dir.path()) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
         "unknown syntax","secret links","audit link","mutations","harmless commands","provider parity",
         "hook passthrough","positional gh verbs","60 everyday commands","trusted extensions","external program options",
-        "policy directory","tool and path selectors","marker files","environment predicates","denial codes","Claude hook exit and JSON"]
+        "policy directory","tool and path selectors","marker files","environment predicates","denial codes","Claude hook exit and JSON",
+        "dispatch allow","dispatch block","dispatch forwarding","dispatch errors","dispatch diagnostics"]
     let results = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,unknown(),fs.1,fs.2,mutations(),harmless(),parity(),
         passthrough(),forge_verbs(),routine_commands()?,trusted_extensions(),program_options(),
-        modules,paths,markers,env_conditions() ?? false,code_cases() ?? false,direct_cases() ?? false]
+        modules,paths,markers,env_conditions() ?? false,code_cases() ?? false,direct_cases() ?? false,
+        clean,blocked_calls,forwarded,errors,diagnostics]
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

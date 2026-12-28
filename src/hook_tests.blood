@@ -39,8 +39,8 @@ test "auto detects native hook discriminators" {
 test "explicit policy schema and inline cases" {
     provide { std.sys.Host } {
         let p = load_policy("example.toml")?
-        assert p.cases.len() == 10
-        for e in p.cases { assert evaluate(e,p).action == e.expected }
+        assert p.cases.len() == 11
+        for e in p.cases { assert routed_action(route(e,p)) == e.expected }
     }
 }
 

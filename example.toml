@@ -1,3 +1,5 @@
+# bguard v2.2.0
+
 [[rules]]
 id = "review-publish"
 match_cmd = "git"
@@ -84,3 +86,15 @@ expect = "deny"
 tool = "Read"
 file = "deps.lock"
 expect = "allow"
+
+# Dispatch calls the configured fallback only for allowed edits in config/.
+[[escalate]]
+name = "review-config"
+match_tools = ["Write", "Edit"]
+match_path_globs = ["config/**"]
+
+[[test]]
+tool = "Edit"
+file = "config/settings.toml"
+expect = "escalate"
+expect_rule = "review-config"
