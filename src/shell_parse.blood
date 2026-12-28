@@ -87,6 +87,11 @@ fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8) -> 
             buf.push_str("<substitution>")
             continue
         }
+        if b == 36 && !c.argv.is_empty() && (peek(s,i) == '?' || (peek(s,i) == '{' && peek(s,i + 1) == '?' && peek(s,i + 2) == '}')) {
+            if peek(s,i) == '?' { i += 1 } else { i += 3 }
+            buf.push_str("0")
+            continue
+        }
         if b == 36 || b == 0 || b == 13 || (quote == 0 && (b == '*' || b == '?' || b == '[' || b == '{' || b == '}' || b == '!')) { fail Invalid {} }
         buf.push_byte(b)
     }

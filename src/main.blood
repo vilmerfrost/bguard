@@ -243,3 +243,17 @@ test "subcommand help flags are recognized" {
     assert !is_help_request(["bogus", "--help"])
     assert !is_help_request(["hook", "--provider", "claude"])
 }
+
+test "safe exit-status expansion allowed in args only" {
+    provide { std.sys.Host } {
+        let p = Policy {}
+        let ok1 = evaluate(ToolEvent { command: "git status; echo \"EXIT=$$?\"", tool_name: "shell" }, p)
+        assert ok1.action == "allow"
+        let ok2 = evaluate(ToolEvent { command: "echo $${?}", tool_name: "shell" }, p)
+        assert ok2.action == "allow"
+        let deny_cmd = evaluate(ToolEvent { command: "$$?", tool_name: "shell" }, p)
+        assert deny_cmd.action == "deny"
+        let deny_var = evaluate(ToolEvent { command: "echo $$HOME", tool_name: "shell" }, p)
+        assert deny_var.action == "deny"
+    }
+}
