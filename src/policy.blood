@@ -1,8 +1,10 @@
 namespace bguard
 
 pub struct Rule {
-    id: str = "", action: str = "", reason: str = "", tool: str = "",
-    cmd: str = "", arg: str = "", glob: str = "",
+    id: str = "", action: str = "", reason: str = "", deny_code: str = "",
+    cmd: str = "", arg: str = "", tools: Vec<str> = [], globs: Vec<str> = [],
+    require_file: str = "", deny_if_file_exists: str = "", require_env: str = "",
+    deny_if_env_equals: Vec<str> = [],
 }
 
 pub struct Policy {
@@ -14,74 +16,13 @@ pub struct Policy {
 pub struct Verdict {
     action: str = "allow",
     rule: str = "default",
+    deny_code: str = "",
     reason: str = "recognized operation",
     commands: Vec<Command> = [],
 }
 
 fn deny(id: str, reason: str) -> Verdict {
-    Verdict { action: "deny", rule: id.clone(), reason: reason.clone() }
-}
-
-fn table(value: toml.Value) -> Map<str,str> fails { Invalid } {
-    let .Table { entries } = value else { fail Invalid {} }
-    let m = Map.new<str,str>()
-    for entry in entries {
-        let .Str { v } = entry.value else { fail Invalid {} }
-        if v.trim() == "" || v.len() > 4096 || std.text.find_byte_in(v,0,v.len(),0) < v.len() { fail Invalid {} }
-        m.insert(entry.key.clone(),v.clone())
-    }
-    m
-}
-
-fn policy_text(s: str) -> Policy fails { Invalid } {
-    if s.len() > 1048576 { fail Invalid {} }
-    let doc = try { toml.parse(s)? } catch { _ => fail Invalid {} }
-    let .Table { entries } = doc else { fail Invalid {} }
-    let policy = Policy {}
-    let ids = Set.new<str>()
-    for entry in entries {
-        let .Array { items } = entry.value else { fail Invalid {} }
-        if items.len() > 1024 || !one(entry.key, ["rules","tests"]) { fail Invalid {} }
-        for item in items {
-            let m = table(item)?
-            if entry.key == "rules" {
-                for k in m.keys_view() {
-                    if !one(k, ["id","action","reason","match_tool","match_cmd","match_arg","match_path_glob"]) { fail Invalid {} }
-                }
-                let r = Rule {
-                    id: m.get("id") ?? "", action: m.get("action") ?? "", reason: m.get("reason") ?? "",
-                    tool: m.get("match_tool") ?? "", cmd: m.get("match_cmd") ?? "",
-                    arg: m.get("match_arg") ?? "", glob: m.get("match_path_glob") ?? "",
-                }
-                if r.id == "" || !ids.insert(r.id.clone()) || !one(r.action, ["allow","deny","defer"]) { fail Invalid {} }
-                policy.rules.push(move r)
-            } else {
-                for k in m.keys_view() {
-                    if !one(k, ["name","cmd","command","file","file_path","tool","cwd","expect","expected"]) { fail Invalid {} }
-                }
-                let cmd = pick(m, ["cmd","command"])?
-                let file = pick(m, ["file","file_path"])?
-                let expected = pick(m, ["expect","expected"])?
-                if !one(expected, ["deny","allow","defer"]) || (cmd == "" && file == "") { fail Invalid {} }
-                let tool = if cmd == "" { "file" } else { "shell" }
-                policy.cases.push(ToolEvent { command: cmd.clone(), file_path: file.clone(), expected: expected.clone(),
-                    tool_name: m.get("tool") ?? tool.clone(), cwd: m.get("cwd") ?? "." })
-            }
-        }
-    }
-    policy
-}
-
-fn load_policy(path: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
-    let file = if path != "" { path.clone() } else { "bguard.toml" }
-    if path == "" {
-        let exists = try { std.sys.Fs.exists(file)? } catch { _ => fail Invalid {} }
-        if !exists { return Policy {} }
-    }
-    let st = std.sys.Fs.stat(file) ?? { fail Invalid {} }
-    if !(st.kind is .File) || st.len > 1048576 { fail Invalid {} }
-    let s = try { std.sys.Fs.read_text(file)? } catch { _ => fail Invalid {} }
-    policy_text(s)?
+    Verdict { action: "deny", rule: id.clone(), deny_code: id.clone(), reason: reason.clone() }
 }
 
 fn fence() -> bsafe.fence.FencePolicy {
@@ -159,7 +100,7 @@ fn risky_push(a: Vec<str>, verb: u64) -> bool {
 
 // Only a command-specific allow can extend the vocabulary. A selector for a
 // verb must match its actual position, never a later operand or sibling call.
-fn extends_command(p: Policy, e: ToolEvent, c: Command, verb: u64) -> bool {
+fn extends_command(p: Policy, e: ToolEvent, c: Command, verb: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
     let name = base_name(c.argv[0])
     for r in p.rules {
         if r.action != "allow" || r.cmd != name { continue }
@@ -169,7 +110,7 @@ fn extends_command(p: Policy, e: ToolEvent, c: Command, verb: u64) -> bool {
             let at: u64 = if verb == 0 { 1 } else { verb }
             if at >= c.argv.len() || c.argv[at] != r.arg { continue }
         }
-        if matches(r,e,c) { return true }
+        if matches(r,e,c,"") && (triggered(r,e.cwd) ?? false) { return true }
     }
     false
 }
@@ -195,7 +136,7 @@ fn risky_git_option(verb: str, flag: str) -> bool {
     false
 }
 
-fn git_command(c: Command, root: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs } {
+fn git_command(c: Command, root: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
     let dir = root.clone()
     let i: u64 = 1
@@ -229,7 +170,7 @@ fn git_command(c: Command, root: str, p: Policy, e: ToolEvent) -> Verdict needs 
     deny("unknown","unsupported git invocation")
 }
 
-fn gh_command(c: Command, p: Policy, e: ToolEvent) -> bool {
+fn gh_command(c: Command, p: Policy, e: ToolEvent) -> bool needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
     let i: u64 = 1
     while i < a.len() {
@@ -270,7 +211,7 @@ fn destructive_task(w: str) -> bool {
         "x","dlx","eval","login","logout","config","owner","yank"])
 }
 
-fn developer_command(c: Command, p: Policy, e: ToolEvent) -> bool {
+fn developer_command(c: Command, p: Policy, e: ToolEvent) -> bool needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
     let name = base_name(a[0])
     if a.len() < 2 { return name == "make" }
@@ -295,7 +236,7 @@ fn developer_command(c: Command, p: Policy, e: ToolEvent) -> bool {
         extends_command(p,e,c,1)
 }
 
-fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs } {
+fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
     let root = directory_path(cwd,c.directory) ?? { return deny("cwd","unsafe shell directory") }
     for w in c.wrapper_args {
@@ -339,21 +280,45 @@ fn glob_matches(pattern: str, path: str) -> bool {
     !(bsafe.fence.check_path(p,path) is .Allow)
 }
 
-fn matches(r: Rule, e: ToolEvent, c: Command) -> bool {
-    if r.tool != "" && r.tool != e.tool_name { return false }
+// A condition describes a reason to apply the action. Multiple conditions
+// are alternatives. Never treat a failed probe as permission to extend a command.
+fn triggered(r: Rule, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if r.require_env != "" && (std.sys.Env.var(r.require_env) ?? "") == "" { return true }
+    if !r.deny_if_env_equals.is_empty() {
+        if std.sys.Env.var(r.deny_if_env_equals[0]) is .Some(value) {
+            if value == r.deny_if_env_equals[1] { return true }
+        }
+    }
+    if r.require_file != "" {
+        let st = try { std.sys.Fs.stat(std.path.join(cwd,r.require_file))? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => return true,
+            _ => ?
+        }
+        if !(st.kind is .File) { return true }
+    }
+    if r.deny_if_file_exists != "" && std.sys.Fs.exists(std.path.join(cwd,r.deny_if_file_exists))? { return true }
+    r.require_file == "" && r.deny_if_file_exists == "" && r.require_env == "" && r.deny_if_env_equals.is_empty()
+}
+
+fn matches(r: Rule, e: ToolEvent, c: Command, resolved: str) -> bool {
+    if !r.tools.is_empty() && !r.tools.contains(e.tool_name) { return false }
     if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) { return false }
     if r.arg != "" {
         if c.argv.len() < 2 { return false }
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
         if !found { return false }
     }
-    if r.glob == "" || glob_matches(r.glob,e.file_path) { return true }
-    for w in c.argv { if glob_matches(r.glob,operand(w)) { return true } }
-    for w in c.redirects { if glob_matches(r.glob,w) { return true } }
+    if r.globs.is_empty() { return true }
+    for pattern in r.globs {
+        if glob_matches(pattern,e.file_path) || glob_matches(pattern,resolved) { return true }
+        if e.file_path.starts_with("/") && e.cwd.starts_with("/") && glob_matches(pattern,std.path.relative(e.cwd,e.file_path)) { return true }
+        for w in c.argv { if glob_matches(pattern,operand(w)) { return true } }
+        for w in c.redirects { if glob_matches(pattern,w) { return true } }
+    }
     false
 }
 
-fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sys.Fs } {
+fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     if e.cwd.len() > 4096 || !(bsafe.fence.check_path(fence(),e.cwd) is .Allow) { return deny("cwd","unsafe working directory") }
     let root = try { std.sys.Fs.resolve(e.cwd)? } catch { std.sys.IoError { .. } => return deny("cwd","unresolved working directory") }
     let st = std.sys.Fs.stat(root) ?? { return deny("cwd","unavailable working directory") }
@@ -364,20 +329,35 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sy
         let v = hard(c,root,p,e)
         if v.action == "deny" { return v }
     }
+    // Inspect both spellings, including links leading to a not-yet-created leaf.
+    let resolved = ""
+    if e.file_path != "" {
+        for r in p.rules {
+            if !r.globs.is_empty() {
+                let path = std.sys.Fs.resolve(std.path.join(root,e.file_path)) ?? { return deny("path","unresolved file path") }
+                resolved = std.path.relative(root,path)
+                if resolved == e.file_path { resolved = "" }
+                break
+            }
+        }
+    }
     let best = Verdict {}
+    let selected = false
     for r in p.rules {
-        let hit = cmds.is_empty() && matches(r,e,Command {})
-        for c in cmds { if matches(r,e,c) { hit = true; break } }
+        let hit = cmds.is_empty() && matches(r,e,Command {},resolved)
+        for c in cmds { if matches(r,e,c,resolved) { hit = true; break } }
         if hit {
-            let v = Verdict { action: r.action.clone(), rule: r.id.clone(), reason: r.reason.clone() }
+            let active = triggered(r,root) ?? { return deny("predicate","cannot inspect rule condition") }
+            if !active { continue }
+            let v = Verdict { action: r.action.clone(), rule: r.id.clone(), reason: r.reason.clone(), deny_code: r.deny_code.clone() }
             if v.action == "deny" { return v }
-            if best.rule == "default" || v.action == "defer" { best = move v }
+            if !selected || (best.action == "allow" && v.action == "defer") { best = move v; selected = true }
         }
     }
     best
 }
 
-pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs } {
+pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let cmds = Vec.new<Command>()
     if e.command != "" {
         cmds = try { parse_shell(e.command)? } catch { Invalid {} => return deny("syntax","unresolved shell syntax") }

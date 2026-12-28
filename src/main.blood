@@ -1,7 +1,7 @@
 namespace bguard
 
 struct Options {
-    mode: str, provider: str = "auto", policy: str = "", cmd: str = "", file: str = "",
+    mode: str, provider: str = "auto", policy: str = "", policy_dir: str = "", cmd: str = "", file: str = "",
     audit: str = "", log: str = "", json: bool = false, stream: bool = false,
 }
 
@@ -10,9 +10,9 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
     let o = Options { mode: a[0].clone() }
     let i: u64 = 1
     if o.mode == "torture-check" && a.len() == 2 && a[1] == "--all" { return o }
-    if !one(o.mode, ["check","explain","replay","test-policy"]) { fail Invalid {} }
-    if o.mode == "test-policy" {
-        if i >= a.len() || a[i] == "" || a[i].starts_with("-") { fail Invalid {} }
+    if !one(o.mode, ["check","hook","explain","replay","test-policy"]) { fail Invalid {} }
+    if o.mode == "test-policy" && i < a.len() && !a[i].starts_with("-") {
+        if a[i].trim() == "" { fail Invalid {} }
         o.policy = a[i].clone()
         i += 1
     }
@@ -26,24 +26,27 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
         if i >= a.len() || a[i].trim() == "" { fail Invalid {} }
         let v = a[i]
         i += 1
-        if k == "--provider" && one(o.mode, ["check","replay"]) && valid_provider(v) { o.provider = v.clone() }
+        if k == "--provider" && one(o.mode, ["check","hook","replay"]) && valid_provider(v) { o.provider = v.clone() }
         else if k == "--policy" && o.mode != "test-policy" { o.policy = v.clone() }
+        else if k == "--policy-dir" { o.policy_dir = v.clone() }
         else if k == "--cmd" && o.mode == "explain" { o.cmd = v.clone() }
         else if k == "--file" && o.mode == "explain" { o.file = v.clone() }
-        else if k == "--audit" && o.mode == "check" { o.audit = v.clone() }
+        else if k == "--audit" && one(o.mode, ["check","hook"]) { o.audit = v.clone() }
         else if k == "--log" && o.mode == "replay" { o.log = v.clone() }
         else { fail Invalid {} }
     }
-    if o.mode == "replay" && (o.log == "" || o.policy == "") { fail Invalid {} }
+    if o.mode == "hook" && o.provider != "claude" { fail Invalid {} }
+    if o.mode == "replay" && o.log == "" { fail Invalid {} }
+    if one(o.mode, ["replay","test-policy"]) && o.policy == "" && o.policy_dir == "" { fail Invalid {} }
     if o.mode == "explain" && o.cmd == "" && o.file == "" { fail Invalid {} }
     o
 }
 
 @derive(std.Json)
-struct Receipt { action: str, rule: str, reason: str }
+struct Receipt { action: str, rule: str, reason: str, deny_code: str }
 
 fn receipt(v: Verdict) -> str {
-    std.json.encode(Receipt { action: v.action.clone(), rule: v.rule.clone(), reason: v.reason.clone() })
+    std.json.encode(Receipt { action: v.action.clone(), rule: v.rule.clone(), reason: v.reason.clone(), deny_code: v.deny_code.clone() })
 }
 
 fn append_record(fd: std.os.Fd, record: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
@@ -70,29 +73,45 @@ fn audit(path: str, v: Verdict) -> bool needs { std.sys.Fs } {
 }
 
 fn response(v: Verdict, provider: str) -> str {
+    format_response(v,provider,false)
+}
+
+fn format_response(v: Verdict, provider: str, diagnostic: bool) -> str {
     // An internal allow leaves the host's approval flow intact, even for custom rules.
     if v.action == "allow" && one(provider, ["claude","cursor"]) { return "{}" }
     let decision = if v.action == "allow" { "allow" } else { "deny" }
-    let message = std.json.encode("${v.rule} - ${v.reason}")
-    if one(provider, ["claude","codex","droid"]) {
-        return "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$decision\",\"permissionDecisionReason\":$message}}"
+    let label = if v.deny_code == "" { v.rule.clone() } else { v.deny_code.clone() }
+    let message = std.json.encode("$label - ${v.reason}")
+    // Native hooks receive their own schema. The diagnostic CLI also exposes
+    // the code and unadorned reason at the top level on blocked calls.
+    let fields = ""
+    if diagnostic && v.action != "allow" {
+        let code = std.json.encode(v.deny_code)
+        let reason = std.json.encode(v.reason)
+        fields = "\"deny_code\":$code,\"reason\":$reason,"
     }
-    if provider == "cursor" { return "{\"permission\":\"deny\",\"user_message\":$message,\"agent_message\":$message}" }
-    if v.action == "defer" { return "{\"action\":\"deny\",\"deferred\":true,\"reason\":$message}" }
+    if one(provider, ["claude","codex","droid"]) {
+        return "{$fields\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$decision\",\"permissionDecisionReason\":$message}}"
+    }
+    if provider == "cursor" { return "{$fields\"permission\":\"deny\",\"user_message\":$message,\"agent_message\":$message}" }
+    if v.action == "defer" {
+        let code = std.json.encode(v.deny_code)
+        return "{\"action\":\"deny\",\"deferred\":true,\"deny_code\":$code,\"reason\":$message}"
+    }
     receipt(v)
 }
 
-fn emit(v: Verdict, provider: str) -> u8 needs { std.sys.Stdio } {
-    let line = response(v,provider)
+fn emit(v: Verdict, provider: str, mode: str) -> u8 needs { std.sys.Stdio } {
+    let line = format_response(v,provider,mode == "check")
     let sent = try std.sys.Stdio.write_out("$line\n")
-    if !sent.is_ok() || v.action != "allow" {
+    if !sent.is_ok() || (mode != "hook" && v.action != "allow") {
         std.sys.Stdio.eprintln("bguard blocked operation (${v.rule})")
         return 2
     }
     0
 }
 
-fn hook(o: Options, p: Policy, bytes: std.bytes.Bytes) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn hook(o: Options, p: Policy, bytes: std.bytes.Bytes) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let provider = o.provider.clone()
     let v = try {
         let raw = bytes.to_str() ?? { fail Invalid {} }
@@ -100,13 +119,13 @@ fn hook(o: Options, p: Policy, bytes: std.bytes.Bytes) -> u8 needs { std.sys.Fs,
         provider = e.provider.clone()
         evaluate(e,p)
     } catch { Invalid {} => deny("event","invalid or oversized input") }
-    if o.audit != "" && !audit(o.audit,v) { return emit(deny("audit","unsafe or unwritable audit log"),provider) }
-    emit(v,provider)
+    if o.audit != "" && !audit(o.audit,v) { return emit(deny("audit","unsafe or unwritable audit log"),provider,o.mode) }
+    emit(v,provider,o.mode)
 }
 
 // Each LF completes one request. Overflow poisons that whole record and
 // consumes no extra storage. EOF without LF cannot commit a partial request.
-fn stream(o: Options, p: Policy) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+fn stream(o: Options, p: Policy) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let chunk = std.bytes.Bytes.new()
     let record = std.bytes.Bytes.new()
     let received = false
@@ -124,7 +143,7 @@ fn stream(o: Options, p: Policy) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails
             }
         }
     }
-    if !received || record.len() != 0 { return emit(deny("event","missing or truncated record"),o.provider) }
+    if !received || record.len() != 0 { return emit(deny("event","missing or truncated record"),o.provider,o.mode) }
     if blocked { 2 } else { 0 }
 }
 
@@ -142,7 +161,7 @@ fn tally(mut n: Counts, v: Verdict, expected: str) {
     if expected != "" && v.action != expected { n.regressions += 1 }
 }
 
-fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let n = Counts {}
     let start = std.perf.now_ns()
     if o.mode == "test-policy" {
@@ -169,10 +188,10 @@ fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails 
 
 fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     if o.mode == "torture-check" { return torture()? }
-    let p = load_policy(o.policy) ?? { return emit(deny("policy","missing or invalid policy"),o.provider) }
-    if o.mode == "check" {
+    let p = load_policies(o.policy,o.policy_dir) ?? { return emit(deny("policy","missing or invalid policy"),o.provider,o.mode) }
+    if one(o.mode, ["check","hook"]) {
         if o.stream { return stream(o,p)? }
-        let input = std.sys.Stdio.read_all_bytes(1048576) ?? { return emit(deny("event","oversized or unreadable input"),o.provider) }
+        let input = std.sys.Stdio.read_all_bytes(1048576) ?? { return emit(deny("event","oversized or unreadable input"),o.provider,o.mode) }
         return hook(o,p,input)
     }
     if o.mode == "explain" {
@@ -189,11 +208,15 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let a = std.os.args()
-        if a.len() == 1 && a[0] == "--help" {
-            std.sys.Stdio.eprintln("bguard check [--provider NAME] [--policy FILE] [--audit LOG.jsonl] [--stream] [--json]\nbguard explain [--cmd CMD] [--file PATH] [--policy FILE] [--json]\nbguard replay --policy FILE --log LOG [--provider NAME] [--json]\nbguard test-policy FILE [--json]\nbguard torture-check --all\nProviders: auto claude codex antigravity muse droid cursor mcp")
+        if a.len() == 1 && a[0] == "--version" {
+            std.sys.Stdio.write_out("bguard 2.1.0\n") ?? { return 2 }
             return 0
         }
-        let o = options(a) ?? { return emit(deny("usage","invalid arguments"),"auto") }
-        run(o) ?? { emit(deny("io","operation failed"),o.provider) }
+        if a.len() == 1 && a[0] == "--help" {
+            std.sys.Stdio.eprintln("bguard hook --provider claude [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl]\nbguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]\nbguard explain [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]\nbguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]\nbguard test-policy [FILE] [--policy-dir DIR] [--json]\nbguard torture-check --all\nbguard --version\nProviders: auto claude codex antigravity muse droid cursor mcp")
+            return 0
+        }
+        let o = options(a) ?? { return emit(deny("usage","invalid arguments"),"auto","check") }
+        run(o) ?? { emit(deny("io","operation failed"),o.provider,o.mode) }
     }
 }

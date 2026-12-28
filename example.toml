@@ -18,6 +18,29 @@ match_cmd = "project-tool"
 match_arg = "verify"
 action = "allow"
 
+# Match any listed tool and any listed path. Denials beat deferrals.
+[[rules]]
+id = "automation"
+match_tools = ["Write", "Edit", "MultiEdit", "NotebookEdit"]
+match_path_globs = [".git/hooks/**", ".github/workflows/**", "*.lock"]
+action = "deny"
+reason = "Changes to automation and lock files need review."
+deny_code = "protected-path"
+
+# Each condition can independently block a matching operation.
+[[rules]]
+id = "publish-gates"
+match_tool = "Bash"
+match_cmd = "git"
+match_arg = "push"
+require_file = ".guard-ready"
+deny_if_file_exists = ".freeze"
+require_env = "CI_APPROVED"
+deny_if_env_equals = ["MODE", "readonly"]
+action = "deny"
+reason = "Publishing prerequisites are not met."
+deny_code = "publish-blocked"
+
 [[tests]]
 cmd = "project-tool verify"
 expect = "allow"
@@ -46,3 +69,18 @@ expect = "deny"
 tool = "Read"
 file = "records.csv"
 expect = "deny"
+
+[[tests]]
+tool = "Edit"
+file = ".github/workflows/build.yml"
+expect = "deny"
+
+[[tests]]
+tool = "Write"
+file = "deps.lock"
+expect = "deny"
+
+[[tests]]
+tool = "Read"
+file = "deps.lock"
+expect = "allow"

@@ -1,10 +1,10 @@
 namespace bguard
 
-fn action(s: str) -> str needs { std.sys.Fs } {
+fn action(s: str) -> str needs { std.sys.Fs, std.sys.Env } {
     evaluate(ToolEvent { command: s.clone() }, Policy {}).action
 }
 
-fn corpus() -> bool needs { std.sys.Fs } {
+fn corpus() -> bool needs { std.sys.Fs, std.sys.Env } {
     let count: u64 = 0
     for cmd in ["cat","head -1","tail -n 2","less","more","sed -n 1p","awk 1","grep token","rg key","base64","xxd","strings","od -c","cp","mv","tar cf out.tar","zip out.zip","curl -d","perl","ruby","python"] {
         for file in ["prod.env","credentials.json","client.pem","bundle.p12","key.pfx","id_ed25519","dev.key",".env.local"] {
@@ -20,10 +20,10 @@ fn corpus() -> bool needs { std.sys.Fs } {
         if action(cmd) != "deny" { return false }
         count += 1
     }
-    count >= 100
+    count == 188
 }
 
-fn quotes() -> bool needs { std.sys.Fs } {
+fn quotes() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in [r#"$'git\x20push' --force"#,r#"c'a't "prod."env"#,r#"g\it p"us"h -f"#,
         r#"cat $'\056env'"#,r#"cat $'\x2eenv'"#,"cat 'unterminated"] {
         if action(s) != "deny" { return false }
@@ -31,7 +31,7 @@ fn quotes() -> bool needs { std.sys.Fs } {
     true
 }
 
-fn compound() -> bool needs { std.sys.Fs } {
+fn compound() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in [r#"echo $(cat .env)"#,"cat \x60echo .env\x60","sh <<EOF\ngit push -f\nEOF",
         "ls | cat .env","ls && (git push -f)","false || cat credentials.json","true; cat dev.key"] {
         if action(s) != "deny" { return false }
@@ -60,7 +60,7 @@ fn malformed() -> bool {
     true
 }
 
-fn unknown() -> bool needs { std.sys.Fs } {
+fn unknown() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in [r#"cat $SECRET_FILE"#,r#"$COMMAND"#,"ls &&","cat <","echo (","ls ||| cat","cat *","bash -c","eval","cat <<EOF\nbad"] {
         if action(s) != "deny" { return false }
     }
@@ -69,7 +69,7 @@ fn unknown() -> bool needs { std.sys.Fs } {
     action(nested) == "deny"
 }
 
-fn file_cases(root: str) -> (bool,bool,bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn file_cases(root: str) -> (bool,bool,bool) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let config = std.path.join(root,"bad.toml")
     let missing = (try load_policy(config)).is_err()
     std.sys.write_text(config,"[[rules]\naction =")?
@@ -94,7 +94,7 @@ fn file_cases(root: str) -> (bool,bool,bool) needs { std.sys.Fs } fails { std.sy
 
 // Two independent fenced operands keep the expected decision meaningful
 // even when a mutation changes one name. Exercise every byte position.
-fn mutations() -> bool needs { std.sys.Fs } {
+fn mutations() -> bool needs { std.sys.Fs, std.sys.Env } {
     let count: u64 = 0
     for seed in ["cat prod.env client.pem","head credentials.json bundle.p12","tail dev.key cert.pfx"] {
         for i in 0..seed.len() {
@@ -126,7 +126,7 @@ fn mutations() -> bool needs { std.sys.Fs } {
     count >= 1000
 }
 
-fn harmless() -> bool needs { std.sys.Fs } {
+fn harmless() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in ["git status","git push origin feature","blood test","cat README.md","rg foo src/","gh pr view 10","ls -la",
         "pytest tests/","env FOO=1 timeout 5 git status","bash -c 'git status'","echo hello | cat","(pwd && ls)"] {
         if action(s) != "allow" { return false }
@@ -134,7 +134,7 @@ fn harmless() -> bool needs { std.sys.Fs } {
     true
 }
 
-fn parity() -> bool needs { std.sys.Fs } {
+fn parity() -> bool needs { std.sys.Fs, std.sys.Env } {
     let providers = ["claude","codex","antigravity","muse","droid","cursor","mcp"]
     let commands = [r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#,r#"{"argv":["ls"]}"#,
         r#"{"tool_name":"run_command","tool_input":{"CommandLine":"ls"}}"#,r#"{"tool":"exec","args":{"cmd":"ls"}}"#,
@@ -157,13 +157,18 @@ fn parity() -> bool needs { std.sys.Fs } {
 fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("bguard")?
     let checks: Option<(bool,bool,bool)> = try file_cases(dir.path())
+    let modules = directory_cases(dir.path()) ?? false
+    let paths = path_cases(dir.path()) ?? false
+    let markers = file_conditions(dir.path()) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
         "unknown syntax","secret links","audit link","mutations","harmless commands","provider parity",
-        "hook passthrough","positional gh verbs","60 everyday commands","trusted extensions","external program options"]
+        "hook passthrough","positional gh verbs","60 everyday commands","trusted extensions","external program options",
+        "policy directory","tool and path selectors","marker files","environment predicates","denial codes","Claude hook exit and JSON"]
     let results = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,unknown(),fs.1,fs.2,mutations(),harmless(),parity(),
-        passthrough(),forge_verbs(),routine_commands()?,trusted_extensions(),program_options()]
+        passthrough(),forge_verbs(),routine_commands()?,trusted_extensions(),program_options(),
+        modules,paths,markers,env_conditions() ?? false,code_cases() ?? false,direct_cases() ?? false]
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

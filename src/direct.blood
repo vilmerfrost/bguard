@@ -1,0 +1,228 @@
+namespace bguard
+
+fn directory_cases(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let dir = std.path.join(root,"rules")
+    let base = std.path.join(root,"base.toml")
+    if !(try load_policies("",dir)).is_err() { return false }
+    std.sys.Fs.make_dir_all(dir)?
+    let a = std.path.join(dir,"10-first.toml")
+    let b = std.path.join(dir,"20-second.toml")
+    let c = std.path.join(dir,"30-last.toml")
+    std.sys.write_text(base,"[[rules]]\nid='base'\naction='defer'")?
+    std.sys.write_text(b,"[[rules]]\nid='second'\naction='deny'")?
+    std.sys.write_text(a,"[[rules]]\nid='first'\naction='deny'")?
+    std.sys.write_text(std.path.join(dir,"ignore.txt"),"invalid")?
+    let p = load_policies(base,dir)?
+    if p.rules.len() != 3 || p.rules[0].id != "base" || p.rules[1].id != "first" || p.rules[2].id != "second" { return false }
+    std.sys.write_text(c,"[[rules]]\nid='base'\naction='allow'")?
+    if !(try load_policies(base,dir)).is_err() { return false }
+    std.sys.write_text(c,"[[rules]")?
+    if !(try load_policies("",dir)).is_err() { return false }
+    std.sys.Fs.remove(c)?
+    std.sys.Fs.symlink("../base.toml",c)?
+    (try load_policies("",dir)).is_err()
+}
+
+fn path_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let p = policy_text(r#"[[rules]]
+id="protected"
+match_tools=["Write","Edit","MultiEdit","NotebookEdit","Grep"]
+match_path_globs=[".git/hooks/**",".github/workflows/**","*.lock"]
+action="deny"
+[[rules]]
+id="ordinary"
+match_tool="Read"
+action="allow""#)?
+    for raw in [r#"{"tool_name":"Write","tool_input":{"file_path":".git/hooks/pre-commit"}}"#,
+        r#"{"tool_name":"Edit","tool_input":{"file_path":"./.github/workflows/build.yml"}}"#,
+        r#"{"tool_name":"MultiEdit","tool_input":{"file_path":"nested/deps.lock","edits":[]}}"#,
+        r#"{"tool_name":"NotebookEdit","tool_input":{"notebook_path":"deps.lock"}}"#,
+        r#"{"tool_name":"Grep","tool_input":{"pattern":"text","path":"deps.lock"}}"#] {
+        let e = normalize(raw,"claude")?
+        if evaluate(e,p).rule != "protected" { return false }
+    }
+    let abs = ToolEvent { tool_name: "Write", cwd: root.clone(), file_path: std.path.join(root,".git/hooks/new") }
+    if evaluate(abs,p).rule != "protected" { return false }
+    let search = normalize(r#"{"tool_name":"Grep","tool_input":{"pattern":"text"}}"#,"claude")?
+    if evaluate(search,p).action != "allow" { return false }
+    if evaluate(ToolEvent { tool_name: "Read", file_path: "deps.lock" },p).rule != "ordinary" { return false }
+    if evaluate(ToolEvent { tool_name: "Read", file_path: ".env" },p).rule != "secret" { return false }
+    evaluate(ToolEvent { tool_name: "Write", file_path: "notes.txt" },p).action == "allow"
+}
+
+fn file_conditions(root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Invalid } {
+    let p = policy_text(r#"[[rules]]
+id="ready"
+match_tool="Edit"
+require_file=".guard-ready"
+deny_if_file_exists=".freeze"
+action="deny""#)?
+    let e = ToolEvent { cwd: root.clone(), tool_name: "Edit", file_path: "page.md" }
+    if evaluate(e,p).rule != "ready" { return false }
+    std.sys.write_text(std.path.join(root,".guard-ready"),"")?
+    if evaluate(e,p).action != "allow" { return false }
+    std.sys.write_text(std.path.join(root,".freeze"),"")?
+    evaluate(e,p).rule == "ready"
+}
+
+fn env_conditions() -> bool needs { std.sys.Fs } fails { Invalid } {
+    let p = policy_text(r#"[[rules]]
+id="approval"
+match_cmd="git"
+require_env="CI_APPROVED"
+action="defer"
+[[rules]]
+id="frozen"
+deny_if_env_equals=["MODE","readonly"]
+action="deny""#)?
+    let e = ToolEvent { command: "git status" }
+    provide { std.sys.Env.Test } {
+        if evaluate(e,p).action != "defer" { return false }
+        std.sys.Env.TestControl.set("CI_APPROVED","")
+        if evaluate(e,p).action != "defer" { return false }
+        std.sys.Env.TestControl.set("CI_APPROVED","yes")
+        if evaluate(e,p).action != "allow" { return false }
+        std.sys.Env.TestControl.set("MODE","readonly")
+        if evaluate(e,p).rule != "frozen" { return false }
+        std.sys.Env.TestControl.set("MODE","normal")
+        if evaluate(e,p).action != "allow" { return false }
+        let empty = policy_text("[[rules]]\nid='empty'\naction='deny'\ndeny_if_env_equals=['EMPTY','']")?
+        if evaluate(e,empty).action != "allow" { return false }
+        std.sys.Env.TestControl.set("EMPTY","")
+        evaluate(e,empty).action == "deny"
+    }
+}
+
+fn code_cases() -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid, std.json.Bad } {
+    let p = policy_text("[[rules]]\nid='locked'\naction='deny'\nreason='Protected file'\ndeny_code='protected-path'")?
+    let v = evaluate(ToolEvent { tool_name: "Edit", file_path: "index.txt" },p)
+    for s in [receipt(v),response(v,"muse"),std.json.encode(v)] {
+        let m = object_fields(s)?
+        if string_value(pick(m,["deny_code"])?)? != "protected-path" || string_value(pick(m,["reason"])?)? != "Protected file" { return false }
+    }
+    true
+}
+
+fn direct_cases() -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid, std.Malformed, std.json.Bad } {
+    let o = options(["hook","--provider","claude"])?
+    let p = policy_text("[[rules]]\nid='locked'\naction='deny'\nreason='Protected file'\ndeny_code='protected-path'")?
+    let event = r#"{"tool_name":"Edit","tool_input":{"file_path":"index.txt"}}"#
+    provide { std.sys.Stdio.Capture } {
+        let b = std.bytes.Bytes.new()
+        b.push_str(event)
+        if hook(o,p,b) != 0 { return false }
+        let m = object_fields(std.sys.Stdio.CaptureControl.stdout_text()?)?
+        let body = object_fields(pick(m,["hookSpecificOutput"])?)?
+        if string_value(pick(body,["permissionDecision"])?)? != "deny" ||
+           string_value(pick(body,["hookEventName"])?)? != "PreToolUse" ||
+           string_value(pick(body,["permissionDecisionReason"])?)? != "protected-path - Protected file" { return false }
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        if hook(o,Policy {},b) != 0 || std.sys.Stdio.CaptureControl.stdout_text()? != "{}\n" { return false }
+        if std.sys.Stdio.CaptureControl.stderr_text()? != "" { return false }
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        if hook(options(["check","--provider","claude"])?,p,b) != 2 { return false }
+        let diagnostic = object_fields(std.sys.Stdio.CaptureControl.stdout_text()?)?
+        string_value(pick(diagnostic,["deny_code"])?)? == "protected-path" && diagnostic.contains("hookSpecificOutput")
+    }
+}
+
+test "directory order, duplicate IDs, corruption and escaping links" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bguard")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert directory_cases(dir.path())?
+    }
+}
+
+test "tool sets and path sets match together" {
+    provide { std.sys.Host } {
+        assert path_cases(std.sys.Fs.resolve(".")?)?
+        assert invalid_json(r#"{"tool_name":"NotebookEdit","tool_input":{"notebook_path":"notes","path":"other"}}"#)
+    }
+}
+
+test "marker files are sampled for each event" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bguard")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert file_conditions(dir.path())?
+        std.sys.Fs.make_dir_all(dir.join("protected")?)?
+        std.sys.Fs.symlink("protected",dir.join("alias")?)?
+        let p = policy_text("[[rules]]\nid='guard'\nmatch_path_globs=['protected/**']\naction='deny'")?
+        let e = ToolEvent { tool_name: "Write", cwd: dir.path().clone(), file_path: "alias/new" }
+        assert evaluate(e,p).rule == "guard"
+    }
+}
+
+test "environment predicates distinguish unset, empty and matching" {
+    provide { std.sys.Host } { assert env_conditions()? }
+}
+
+test "deny codes survive receipt serialization" {
+    provide { std.sys.Host } { assert code_cases()? }
+}
+
+test "direct Claude decisions use a separate exit contract" {
+    provide { std.sys.Host } {
+        assert direct_cases()?
+        assert (try options(["hook","--provider","cursor"])).is_err()
+        assert (try options(["hook","--provider","claude","--stream"])).is_err()
+        assert (try options(["check","--policy-dir"])).is_err()
+    }
+}
+
+test "arrays and predicate schema reject ambiguous or invalid inputs" {
+    for s in ["match_tools=[]","match_tools=['Edit',1]","match_tools='Edit'","match_path_globs=['']",
+        "match_path_glob='a'\nmatch_path_globs=['b']","match_tools=['Edit']\nmatch_tool='Read'",
+        "deny_if_env_equals=['X']","deny_if_env_equals=['X','Y','Z']","require_env='X=Y'","deny_code=false"] {
+        assert (try policy_text("[[rules]]\nid='guard'\naction='deny'\n$s")).is_err()
+    }
+}
+
+test "direct hook blocks bad policies, audit failures, malformed events and defer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bguard")?
+        defer std.r#test.TempDir.close(move dir)?
+        let rules = dir.join("rules")?
+        std.sys.Fs.make_dir_all(rules)?
+        std.sys.write_text(dir.join("rules/a.toml")?,"[[rules]]\nid='review'\naction='defer'")?
+        let o = options(["hook","--provider","claude","--policy-dir",rules.clone()])?
+        for which in ["review","event","audit","policy"] {
+            provide { std.sys.Stdio.Capture } {
+                let input = if which == "event" { "{" } else { "{\"command\":\"ls\"}" }
+                if which == "audit" { o.audit = dir.join("invalid.txt")? }
+                if which == "policy" { o.policy_dir = dir.join("missing")? }
+                std.sys.Stdio.CaptureControl.feed_text(input)
+                assert run(o)? == 0
+                let raw = std.sys.Stdio.CaptureControl.stdout_text()?
+                let m = object_fields(raw)?
+                let body = object_fields(pick(m,["hookSpecificOutput"])?)?
+                assert string_value(pick(body,["permissionDecision"])?)? == "deny"
+                assert string_value(pick(body,["permissionDecisionReason"])?)?.starts_with("$which - ")
+            }
+        }
+    }
+}
+
+test "conditional extensions keep hard restrictions and respect their predicate" {
+    provide { std.sys.Host } {
+        let p = policy_text(r#"[[rules]]
+id="verify"
+action="allow"
+match_cmd="project-tool"
+match_arg="verify"
+deny_if_env_equals=["MODE","enabled"]
+[[rules]]
+id="all"
+action="allow""#)?
+        let e = ToolEvent { command: "project-tool verify" }
+        provide { std.sys.Env.Test } {
+            assert evaluate(e,p).action == "deny"
+            std.sys.Env.TestControl.set("MODE","enabled")
+            assert evaluate(e,p).rule == "verify"
+            for cmd in ["project-tool verify .env","git push -f","gh pr merge 1 --admin"] {
+                assert evaluate(ToolEvent { command: cmd.clone() },p).action == "deny"
+            }
+        }
+    }
+}

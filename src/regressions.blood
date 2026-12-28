@@ -7,7 +7,7 @@ fn everyday() -> Vec<str> {
         "printf ok >&2","ls 2>&-","cat <&0",
         "blood check","blood lint","blood build --release",
         "blood guide std","rg '\\bfn\\b' src","grep 'foo\\|bar' file.txt",
-        "rg --files src","rg -n 'fn main' src","grep -R TODO src",
+        "rg --files src","rg -n 'fn main' src","grep -R FIXME src",
         "git commit -m '$message'","cd src && npm test","cd src && ls",
         "cd . && git status","cd src","npm test",
         "npm ci","npm run build","npm run lint",
@@ -38,7 +38,7 @@ fn routine_commands() -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.
     cases.len() == 60
 }
 
-fn passthrough() -> bool needs { std.sys.Fs } {
+fn passthrough() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in [r#"{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}"#,
         r#"{"tool_name":"Write","tool_input":{"file_path":".git/hooks/pre-commit"}}"#,
         r#"{"tool_name":"Write","tool_input":{"file_path":".claude/settings.json"}}"#,
@@ -50,7 +50,7 @@ fn passthrough() -> bool needs { std.sys.Fs } {
     true
 }
 
-fn forge_verbs() -> bool needs { std.sys.Fs } {
+fn forge_verbs() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in ["gh repo delete pr --yes","gh workflow run pr","gh api -X DELETE /repos/o/r --jq pr",
         "gh -R o/r repo delete pr --yes","gh --repo pr api /repos","gh --hostname pr workflow run pr",
         "gh repo delete --version","gh --unknown pr list","gh -R pr","gh --repo=owner/repo pr merge 1 --admin"] {
@@ -59,7 +59,7 @@ fn forge_verbs() -> bool needs { std.sys.Fs } {
     action("gh pr view 123") == "allow" && action("gh -R owner/repo pr list") == "allow"
 }
 
-fn program_options() -> bool needs { std.sys.Fs } {
+fn program_options() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in ["git grep -Osh term","git -C src grep -O sh","git grep -nOsh term","git grep --open-files-in-pager=sh term",
         "git grep --open-files-in-pager term","sort --compress-program=sh","sort --compress-program sh",
         "rg --hostname-bin=sh","rg --hostname-bin sh","rg --pre=sh","rg --pre sh","rg --pre-glob=src",
@@ -69,7 +69,7 @@ fn program_options() -> bool needs { std.sys.Fs } {
     true
 }
 
-fn trusted_extensions() -> bool needs { std.sys.Fs } {
+fn trusted_extensions() -> bool needs { std.sys.Fs, std.sys.Env } {
     let p = policy_text(r#"[[rules]]
 id="node-test"
 action="allow"

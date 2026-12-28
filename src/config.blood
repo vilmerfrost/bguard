@@ -1,0 +1,140 @@
+namespace bguard
+
+fn scalar(value: toml.Value) -> str fails { Invalid } {
+    let .Str { v } = value else { fail Invalid {} }
+    if v.trim() == "" || v.len() > 4096 || std.text.find_byte_in(v,0,v.len(),0) < v.len() { fail Invalid {} }
+    v.clone()
+}
+
+fn env_pair(value: toml.Value) -> Vec<str> fails { Invalid } {
+    let .Array { items } = value else { fail Invalid {} }
+    if items.len() != 2 { fail Invalid {} }
+    let name = scalar(items[0])?
+    let .Str { v } = items[1] else { fail Invalid {} }
+    if name.contains("=") || v.len() > 4096 || std.text.find_byte_in(v,0,v.len(),0) < v.len() { fail Invalid {} }
+    [move name,v.clone()]
+}
+
+fn strings(value: toml.Value) -> Vec<str> fails { Invalid } {
+    let .Array { items } = value else { fail Invalid {} }
+    if items.is_empty() || items.len() > 1024 { fail Invalid {} }
+    let result = Vec.new<str>()
+    for item in items { result.push(scalar(item)?) }
+    result
+}
+
+fn rule(value: toml.Value) -> Rule fails { Invalid } {
+    let .Table { entries } = value else { fail Invalid {} }
+    let r = Rule {}
+    for entry in entries {
+        let k = entry.key
+        if k == "match_tool" || k == "match_tools" {
+            if !r.tools.is_empty() { fail Invalid {} }
+            r.tools = if k == "match_tool" { [scalar(entry.value)?] } else { strings(entry.value)? }
+        } else if k == "match_path_glob" || k == "match_path_globs" {
+            if !r.globs.is_empty() { fail Invalid {} }
+            r.globs = if k == "match_path_glob" { [scalar(entry.value)?] } else { strings(entry.value)? }
+        } else if k == "deny_if_env_equals" {
+            r.deny_if_env_equals = env_pair(entry.value)?
+        } else {
+            let v = scalar(entry.value)?
+            if k == "id" { r.id = move v }
+            else if k == "action" { r.action = move v }
+            else if k == "reason" { r.reason = move v }
+            else if k == "deny_code" { r.deny_code = move v }
+            else if k == "match_cmd" { r.cmd = move v }
+            else if k == "match_arg" { r.arg = move v }
+            else if k == "require_file" { r.require_file = move v }
+            else if k == "deny_if_file_exists" { r.deny_if_file_exists = move v }
+            else if k == "require_env" && !v.contains("=") { r.require_env = move v }
+            else { fail Invalid {} }
+        }
+    }
+    if r.id == "" || !one(r.action, ["allow","deny","defer"]) { fail Invalid {} }
+    if r.action != "allow" && r.deny_code == "" { r.deny_code = r.id.clone() }
+    r
+}
+
+fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
+    let .Table { entries } = item else { fail Invalid {} }
+    let m = Map.new<str,str>()
+    for entry in entries {
+        if !one(entry.key, ["name","cmd","command","file","file_path","tool","cwd","expect","expected"]) { fail Invalid {} }
+        m.insert(entry.key.clone(),scalar(entry.value)?)
+    }
+    let cmd = pick(m, ["cmd","command"])?
+    let file = pick(m, ["file","file_path"])?
+    let expected = pick(m, ["expect","expected"])?
+    if !one(expected, ["deny","allow","defer"]) || (cmd == "" && file == "") { fail Invalid {} }
+    let tool = if cmd == "" { "file" } else { "shell" }
+    ToolEvent { command: move cmd, file_path: move file, expected: move expected,
+        tool_name: m.get("tool") ?? tool.clone(), cwd: m.get("cwd") ?? "." }
+}
+
+// Parse each document separately. A broken fragment cannot borrow a header or
+// keys from its neighbour. IDs and limits apply to the combined policy.
+fn append_policy(mut p: Policy, mut ids: Set<str>, s: str) fails { Invalid } {
+    if s.len() > 1048576 { fail Invalid {} }
+    let doc = try { toml.parse(s)? } catch { _ => fail Invalid {} }
+    let .Table { entries } = doc else { fail Invalid {} }
+    for entry in entries {
+        let .Array { items } = entry.value else { fail Invalid {} }
+        if items.len() > 1024 || !one(entry.key, ["rules","tests"]) { fail Invalid {} }
+        for item in items {
+            if entry.key == "rules" {
+                let r = rule(item)?
+                if p.rules.len() >= 1024 || !ids.insert(r.id.clone()) { fail Invalid {} }
+                p.rules.push(move r)
+            } else {
+                if p.cases.len() >= 1024 { fail Invalid {} }
+                p.cases.push(policy_case(item)?)
+            }
+        }
+    }
+}
+
+fn policy_text(s: str) -> Policy fails { Invalid } {
+    let p = Policy {}
+    let ids = Set.new<str>()
+    append_policy(mut p,mut ids,s)?
+    p
+}
+
+fn load_policy(path: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
+    let file = if path != "" { path.clone() } else { "bguard.toml" }
+    if path == "" {
+        let exists = try { std.sys.Fs.exists(file)? } catch { _ => fail Invalid {} }
+        if !exists { return Policy {} }
+    }
+    let st = std.sys.Fs.stat(file) ?? { fail Invalid {} }
+    if !(st.kind is .File) || st.len > 1048576 { fail Invalid {} }
+    let s = try { std.sys.Fs.read_text(file)? } catch { _ => fail Invalid {} }
+    policy_text(s)?
+}
+
+fn load_policies(path: str, dir: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
+    if dir == "" { return load_policy(path)? }
+    let p = if path == "" { Policy {} } else { load_policy(path)? }
+    let ids = Set.new<str>()
+    for r in p.rules { ids.insert(r.id.clone()) }
+    let st = std.sys.Fs.stat(dir) ?? { fail Invalid {} }
+    if !(st.kind is .Dir) { fail Invalid {} }
+    let root = std.sys.Fs.resolve(dir) ?? { fail Invalid {} }
+    let listing = std.sys.Fs.list_lossless(root) ?? { fail Invalid {} }
+    if !listing.invalid.is_empty() { fail Invalid {} }
+    let files = Vec.new<str>()
+    for entry in listing.entries {
+        if entry.kind is .Symlink { fail Invalid {} }
+        if entry.name.ends_with(".toml") {
+            if !(entry.kind is .File) { fail Invalid {} }
+            files.push(entry.name.clone())
+        }
+    }
+    files.sort()
+    for name in files {
+        let file = bsafe.pinned.read_file_safe(fence(),root,name,1048576) ?? { fail Invalid {} }
+        let s = std.text.from_utf8(file.bytes) ?? { fail Invalid {} }
+        append_policy(mut p,mut ids,s)?
+    }
+    p
+}
