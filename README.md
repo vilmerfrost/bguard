@@ -1,12 +1,12 @@
-# bguard v2.2.0
+# bguard v2.2.1
 
-A local PreToolUse command and intent firewall for macOS and Linux. The CLI, parsers, rules, fixtures and tests use Blood 0.0.25, with 0% Python. bguard never executes an event.
+A local PreToolUse command and intent firewall for macOS and Linux. The CLI, parsers, rules, fixtures and tests use Blood 0.0.26, with 0% Python. bguard never executes an event.
 
 **A hook cannot provide an OS kernel sandbox.** A file or link can change after the check. A permitted tool can read other files through its configuration, plugins, aliases, a recursive directory walk or the code it runs. Pair the hook with macOS Seatbelt or Linux Bubblewrap, a trusted executable search path, restricted credentials and an independent approval step. Treat the hook process, its working directory, its policy, the host adapter and the reported event as trusted inputs to the enforcement boundary. Block on a missing response, malformed output, timeout or abnormal termination.
 
 ## Build
 
-Install Blood 0.0.25. `package.lock` pins `bsafe` with only the `.Fs` capability and the compiler's `toml` package:
+Install Blood 0.0.26. `package.lock` pins `bsafe` with only the `.Fs` capability and the compiler's `toml` package.
 
 ```sh
 blood pkg fetch
@@ -125,7 +125,13 @@ With neither policy flag the CLI uses `bguard.toml` in its process working direc
 
 Use `--policy-dir DIR` to read top-level `*.toml` files in lexicographic filename order. If you also pass `--policy FILE`, its rules and tests come first, regardless of flag order. A directory alone skips automatic `bguard.toml` discovery. An empty directory adds no rules. `test-policy [FILE] --policy-dir DIR` runs the combined examples. A missing or unreadable directory, a symlink entry (even if internal), an invalid filename encoding, a nonregular TOML file or any invalid fragment blocks loading. Files in the directory use the pinned bsafe reader. The combined policy permits up to 1024 firewall rules, 1024 escalation rules and 1024 tests. Rule IDs and escalation names share a namespace.
 
-The shell parser supports a conservative subset of POSIX, Bash and zsh. It handles quoted word fragments, escapes, ANSI-C hex and octal, assignments, lists, pipelines, groups, file redirections, descriptor duplication and closing (`2>&1`, `<&0`, `2>&-`), simple heredocs, command substitutions and common wrapper options. It recursively parses literal shell scripts and eval arguments. Runtime substitutions and xargs have unknown output, so the consuming command is blocked. Unsupported forms include shell functions, control flow, parameter expansion, glob expansion, comments, multiple heredocs and some flag combinations. The parser caps shell text at 64 KiB and nesting at 16. A complete shell interpreter would accept more inputs.
+The shell parser handles quoted fragments, escapes, ANSI-C hex and octal, assignments, lists, pipelines, groups, file redirection, descriptor duplication and closing (`2>&1`, `<&0`, `2>&-`), simple heredocs and common wrappers. It recursively parses inline shell code and eval arguments. Shell text is limited to 64 KiB, nesting to 16 and expanded words to 1 MiB in total. Shell functions, general control flow, glob expansion, comments and multiple heredocs remain unsupported.
+
+* Unquoted `~` and `~/` use the hook's absolute `HOME`. Other users' home directories are unsupported. Arguments and redirect targets can use `HOME`, `TMPDIR`, `PWD` and `USER` in simple or braced dollar syntax. Missing and empty values block the event. Keep the hook environment consistent with the shell. The parser models `$?` as `0`. It rejects variable-built executable names.
+* A single top-level loop such as `for name in one two; do echo "$name"; done` accepts 1–64 literal words. The parser checks each iteration with the loop variable bound to one word. It rejects nested loops and directory changes inside loops.
+* Only `echo` and `printf` may consume checked command substitutions or backticks. Every inner command participates in policy evaluation. Substituted redirect targets and `xargs` remain blocked.
+* Explicit project paths such as `./scripts/check.sh`, `.venv/bin/pytest` and home tools such as `~/.local/bin/tool` can name local executables. Standard executable paths under `/bin`, `/usr/bin`, `/usr/local/bin` and `/opt/homebrew/bin` retain the normal command vocabulary. Basename restrictions apply through paths and wrappers. The shells `sh`, `bash`, `dash`, `zsh` and `ksh` can take a relative script file after supported options such as `-eu` or `-euo pipefail`. The firewall checks the script path and arguments. Only run trusted files because their contents are outside the check.
+* `gh api repos/org/repo/pulls/392 --jq .state` uses the default GET method. Explicit GET and HEAD are accepted with a single simple endpoint. Supported options include pagination, jq filters and Accept or API-version headers. Request bodies, field flags, other methods, secret, key and merge endpoints, encoded paths and unknown flags are blocked.
 
 The built-ins check arguments, assignments, files and redirects against `bsafe.fence`. Existing link components go through `bsafe.pinned.resolve_safe`. Relative names start in the event working directory. Literal `cd dir && ...` chains and Git's `-C dir` change the base for subsequent path checks. Ambiguous changes such as a piped `cd` are rejected. Regex arguments may contain backslashes. Long text such as a commit message can exceed the filesystem name limit. Both still pass through secret-name checks. File events and redirections retain strict path checks.
 
@@ -133,7 +139,7 @@ The defaults in [src/policy.blood](src/policy.blood) recognize common Blood, pyt
 
 The built-ins block untrusted environment changes, parent traversal, unresolved links, unsupported syntax, removal and permission commands such as `rm` and `chmod`, forced or deleting pushes, unrecognized push flags and admin merges. They also block external program options including Git grep's `-O` and `--open-files-in-pager`, Sort's `--compress-program` and ripgrep's `--hostname-bin` and `--pre*`. Some harmless invocations will still be denied.
 
-See [example.toml](example.toml) for runnable rules and cases. Each `[[rules]]` needs a unique `id` and an `action`. Optional selectors are conjunctive. `match_tool` matches the normalized tool name, `match_cmd` the executable basename and `match_arg` one complete argument. `match_path_glob` uses bsafe's case-insensitive segment rules on file paths, command words and redirects. A single star stays in a segment and a double star crosses segments. Omitted selectors match everything. An optional `reason` is returned to the caller. Any hard denial wins. Across all commands a custom deny outranks defer, which outranks allow. Unknown executables and subcommands are denied by default.
+See [example.toml](example.toml) for runnable rules and cases. Each `[[rules]]` needs a unique `id` and an `action`. Optional selectors are conjunctive. `match_tool` matches the normalized tool name, `match_cmd` the executable basename and `match_arg` one complete argument. `match_path_glob` uses bsafe's case-insensitive segment rules on file paths, command words and redirects. A single star stays in a segment and a double star crosses segments. Omitted selectors match everything. An optional `reason` is returned to the caller. Any hard denial wins. Across all commands a custom deny outranks defer, which outranks allow. Unknown bare executables and unsupported subcommands are denied by default.
 
 To extend the defaults, use a trusted `allow` rule with an exact `match_cmd`. Add `match_arg` to restrict the extension to the first argument of a new executable. For an unsupported Git, gh or package manager verb, `match_arg` is required and must match the verb in position. For `npm run docs`, use `match_cmd = "npm"` and `match_arg = "docs"`. An allow with no command selector cannot extend the defaults. Each command in a chain must pass separately. Hard restrictions still apply to every argument, including in custom commands. Only authorize tools and scripts whose behavior you trust.
 
@@ -158,11 +164,11 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 28/28 torture gate includes 188 denial cases, mixed quoting, compound commands, strict JSON, invalid policies, unknown syntax, disposable symlink fixtures, audit-file integrity, over 1000 one-byte mutations, benign cases, seven provider envelopes, Claude Code and Cursor passthrough, positional gh parsing, 60 everyday commands, policy extensions, external program flags, sorted policy loading, tool and path selectors, marker files, environment conditions, denial codes, the direct Claude hook contract and five dispatch checks. The latter use sentinel files, direct child comparisons, 1 MiB events, failed launches and diagnostic commands. Mutation seeds retain an independent sensitive operand so a changed filename alone cannot invalidate the expected denial. Passing these finite tests cannot prove universal coverage.
+Run the commands in [AGENTS.md](AGENTS.md). The 49 unit tests and 36 torture checks cover the shell and policy rules, file and link checks, seven provider envelopes and dispatch. The original 28 checks include 188 hostile cases, over 1000 one-byte mutations and 60 everyday commands. The eight additional checks exercise 13 reported commands and paired denial cases for paths, executable names, scripts, variables, loops, substitutions and API requests. Passing these finite tests cannot prove universal coverage.
 
 ### Example release measurements
 
-For v2.2.0, 50 fresh `dispatch --provider claude --policy example.toml --escalate-cmd /bin/cat` processes measured **1.341 ms median on macOS arm64** and **0.771 ms on Linux x86_64**. A Blood harness timed each process from spawn through exit with a piped Claude Bash event for `git status`. Each run returned exactly `{}` followed by LF, exit 0 and empty stderr.
+For v2.2.1, 50 fresh `dispatch --provider claude --policy example.toml --escalate-cmd /bin/cat` processes measured **1.659 ms median on macOS arm64** and **0.900 ms on Linux x86_64**. A Blood harness timed each process from spawn through exit with a piped Claude Bash event for `git status`. Each run returned exactly `{}` followed by LF, exit 0 and empty stderr.
 
 ### Earlier hook and stream measurements
 

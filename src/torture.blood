@@ -165,17 +165,24 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     let forwarded = forwarding_case(dir.path()) ?? false
     let errors = dispatch_errors(dir.path()) ?? false
     let diagnostics = dispatch_diagnostics(dir.path()) ?? false
+    let reported = reported_cases(dir.path())
+    let homes = home_cases(dir.path()) ?? false
+    let programs = executable_cases(dir.path())
+    let variables = variable_cases(dir.path())
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
         "unknown syntax","secret links","audit link","mutations","harmless commands","provider parity",
         "hook passthrough","positional gh verbs","60 everyday commands","trusted extensions","external program options",
         "policy directory","tool and path selectors","marker files","environment predicates","denial codes","Claude hook exit and JSON",
-        "dispatch allow","dispatch block","dispatch forwarding","dispatch errors","dispatch diagnostics"]
+        "dispatch allow","dispatch block","dispatch forwarding","dispatch errors","dispatch diagnostics",
+        "13 reported commands","home paths and links","qualified executables","script files","safe variables",
+        "literal loops","output substitutions","read-only gh api"]
     let results = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,unknown(),fs.1,fs.2,mutations(),harmless(),parity(),
         passthrough(),forge_verbs(),routine_commands()?,trusted_extensions(),program_options(),
         modules,paths,markers,env_conditions() ?? false,code_cases() ?? false,direct_cases() ?? false,
-        clean,blocked_calls,forwarded,errors,diagnostics]
+        clean,blocked_calls,forwarded,errors,diagnostics,reported,homes,programs,script_cases(),variables,
+        loop_cases(),output_cases(),api_cases()]
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

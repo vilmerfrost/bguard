@@ -1,0 +1,146 @@
+namespace bguard
+
+// Decision fixtures only. No event text is executed.
+fn decisions(allow: Vec<str>, block: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for cmd in allow { if action(cmd) != "allow" { return false } }
+    for cmd in block { if action(cmd) != "deny" { return false } }
+    true
+}
+
+fn reported_cases(root: str) -> bool needs { std.sys.Fs } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME",root)
+        std.sys.Env.TestControl.set("TMPDIR",root)
+        let cases: Vec<str> = ["./scripts/check.sh 123456","./scripts/check.sh","bash scripts/check.test.sh",
+            "./web/node_modules/.bin/vitest --version","~/.config/tool/bin/py --version",
+            r#"for name in one two; do echo "$name"; done"#,r#"echo ok > "$TMPDIR/guard-test.txt""#,
+            "head -n 5 ~/.config/tool/profile.md","tail -n 3 ~/.config/tool/briefs/state.md",
+            "head -n 2 ~/.notes.md","ls ~/.config/tool/briefs",r#"echo "$(git rev-parse HEAD)""#,
+            "gh api repos/org/repo/pulls/392 --jq .state"]
+        cases.len() == 13 && decisions(cases,[])
+    }
+}
+
+fn home_cases(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = std.path.join(root,"fixture.pem")
+    std.sys.write_text(target,"fixture")?
+    std.sys.Fs.symlink("fixture.pem",std.path.join(root,"notes"))?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(target),std.path.OsPath.from_str(std.path.join(root,"manual")))?
+    std.sys.Fs.make_dir_all(std.path.join(root,"bin"))?
+    std.sys.Fs.symlink("../fixture.pem",std.path.join(root,"bin/tool"))?
+    std.sys.Fs.symlink("/bin/echo",std.path.join(root,"bin/outside"))?
+    std.sys.write_text(std.path.join(root,"bin/git"),"fixture")?
+    std.sys.Fs.symlink("git",std.path.join(root,"bin/alias"))?
+    provide { std.sys.Env.Test } {
+        if action("ls ~") != "deny" { return false }
+        std.sys.Env.TestControl.set("HOME","")
+        if action("cat ~/notes") != "deny" { return false }
+        std.sys.Env.TestControl.set("HOME",root)
+        decisions(["ls ~","ls ~/.config/app/briefs","head -n 5 ~/.config/app/profile.md","tail -n 3 ~/.config/app/state.md"],
+            ["cat ~/.ssh/id_ed25519","cat ~/.env","cat ~/.env.local","cat ~/.aws/credentials","cat ~/client.pem",
+             "cat ~/dev.key","cat ~/prod.env","cat ~root/.bashrc","cat ~/notes","cat ~/manual","~/bin/tool",
+             "~/bin/outside","~/bin/alias push -f",
+             "cat ~/../notes","echo ok > ~/notes",r#"cat "$HOME/notes""#,r#"cat "${HOME}/manual""#])
+    }
+}
+
+fn executable_cases(root: str) -> bool needs { std.sys.Fs } {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME",root)
+        decisions(["./scripts/approve.sh","scripts/check.sh","web/node_modules/.bin/vitest",".venv/bin/pytest",
+            "~/.local/bin/tool","~/.config/app/bin/py --version","./git status","env CI=1 ./scripts/check.sh"],
+            ["/bin/rm -rf /","./rm -rf /","/usr/bin/git push -f","./git push --mirror","~/.local/bin/git push -f",
+             "./gh pr merge 1 --admin","./npm publish","tools/pnpm remove x","./yarn clean","./bun x","./cargo clean",
+             "./make clean","./bash -c 'cat .env'","./eval 'git push -f'","./script.sh .env","~/.local/bin/tool client.pem",
+             "./script.sh > prod.env","./.env","./client.pem","../tool","dir/../tool","~/scripts/tool","/tmp/tool",
+             "./chmod","./rmdir","./unlink","./chown","./dd","./mkfs","./shred","./script.sh --file=.env","./RM -rf /"])
+    }
+}
+
+fn script_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    for sh in ["bash","sh","dash","zsh","ksh"] {
+        if !decisions(["$sh scripts/check.sh","$sh -eu scripts/check.sh test","$sh -x scripts/check.sh"],
+            ["$sh -c","$sh -c 'git push -f'","$sh -c 'cat .env'","$sh .env","$sh /etc/passwd","$sh -e ../tool",
+             "$sh -u scripts/check.sh client.pem","$sh -ex scripts/check.sh > .env","$sh -e","$sh -o unsafe scripts/check.sh"]) { return false }
+    }
+    decisions(["bash -euo pipefail scripts/check.sh","bash -ex scripts/check.sh","/bin/sh -e scripts/check.sh"],
+        ["sh <<EOF\ngit push -f\nEOF","eval","bash -euo pipefail -c 'git push --force'","bash ''","bash +c 'cat .env'"])
+}
+
+fn variable_cases(root: str) -> bool needs { std.sys.Fs } {
+    provide { std.sys.Env.Test } {
+        for key in ["HOME","TMPDIR","PWD","USER"] {
+            let cmd = "echo $$$key"
+            if action(cmd) != "deny" { return false }
+            std.sys.Env.TestControl.set(key,"")
+            if action(cmd) != "deny" { return false }
+            if key == "USER" { std.sys.Env.TestControl.set(key,"demo") }
+            else { std.sys.Env.TestControl.set(key,root) }
+        }
+        if !decisions([r#"ls "$HOME/.config""#,r#"ls "${HOME}/.config""#,r#"echo ok > "${TMPDIR}/log""#,
+            r#"cat "$PWD/README.md""#,r#"ls ${PWD}"#,r#"echo $USER ${USER} $?"#,r#"> "$TMPDIR/out" echo ok"#],
+            [r#"cat $SECRET_FILE"#,r#"$COMMAND"#,r#"$HOME/bin/tool"#,r#"env $USER"#,r#"cat "$HOME/.env""#,
+             r#"cat "$HOME/.ssh/id_ed25519""#,r#"echo x > "$TMPDIR/.env""#,r#"echo x > "$HOME/client.pem""#,
+             r#"cat ${PWD}/dev.key"#,r#"echo ${HOME:-.env}"#,r#"echo $HOME_EXTRA"#]) { return false }
+        let v = evaluate(ToolEvent { command: r#"echo "$USER" > "$TMPDIR/log""# },Policy {})
+        v.action == "allow" && v.commands[0].argv[1] == "demo" && v.commands[0].redirects[0] == "$root/log"
+    }
+}
+
+fn loop_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let many = std.text.repeat("one ",64)
+    if !decisions(["for item_2 in a b\ndo\n echo $${item_2}; echo ok\ndone","for x in $many; do echo $$x; done"],
+        [r#"for f in README.md .env; do cat "$f"; done"#,r#"for f in *; do cat "$f"; done"#,
+         r#"for c in "git push -f"; do eval "$c"; done"#,"for x in a; do rm -rf /; done",
+         r#"for f in ok client.pem; do echo x > "${f}"; done"#,r#"for x in one; do echo "$x"; git push -f; done"#,
+         "for 2x in a; do echo ok; done","for x in a; do echo ok","for x in a; do echo ok; done; rm -rf /",
+         "for x in $many extra; do echo ok; done",r#"for x in $(pwd); do echo "$x"; done"#]) { return false }
+    let v = evaluate(ToolEvent { command: r#"for name in one two; do echo "$name"; done"# },Policy {})
+    v.action == "allow" && v.commands.len() == 2 && v.commands[0].argv[1] == "one" && v.commands[1].argv[1] == "two"
+}
+
+fn output_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !decisions([r#"echo "$(git rev-parse HEAD)""#,r#"printf '%s\n' "$(git branch --show-current)""#,"echo \x60pwd\x60"],
+        [r#"echo $(cat .env)"#,r#"cat $(echo .env)"#,"cat \x60echo .env\x60","xargs cat <<< .env","xargs echo <<< ok",
+         r#"git push $(echo --force)"#,r#"head $(echo prod.env)"#,r#"echo $(pwd) > .env"#,r#"echo ok > $(pwd)"#,
+         r#"echo $(git status; git push -f)"#,r#"echo $(pwd) client.pem"#,r#"echo $(echo $(cat .env))"#]) { return false }
+    let p = Policy { rules: [Rule { id: "review", cmd: "git", action: "defer" }] }
+    evaluate(ToolEvent { command: r#"echo "$(git rev-parse HEAD)""# },p).action == "defer"
+}
+
+fn api_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ep = "repos/org/repo/issues"
+    for flag in ["-X POST","-XPOST","--method DELETE","--method=DELETE","-Xpatch","--method=pUt","-X GET -XPOST",
+        "-f name=x","-F name=x","-fname=x","-Fname=x","--field name=x","--raw-field name=x","--input file",
+        "--field=name=x","--raw-field=name=x","--input=file","-H 'X-HTTP-Method-Override: DELETE'"] {
+        if action("gh api $flag $ep") != "deny" || action("gh api $ep $flag") != "deny" { return false }
+    }
+    for path in ["secrets","actions/SECRETS/name","keys","merges","pulls/1/merge","%73ecrets","deploy-keys"] {
+        if action("gh api repos/org/repo/$path") != "deny" { return false }
+    }
+    decisions(["gh api -H 'Accept: application/vnd.github+json' $ep --paginate","gh api -X GET /$ep",
+        "gh api -Xhead $ep","gh api $ep --method=Get","gh api --method HEAD $ep"],
+        ["gh api","gh api -X","gh auth","gh secret","gh ssh-key","gh gpg-key","gh repo","gh workflow",
+         "gh alias","gh extension","gh pr merge --admin","gh api repos/org/repo --input=.env"])
+}
+
+test "all thirteen developer command shapes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bguard")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert reported_cases(dir.path())
+    }
+}
+test "home paths check real symlinks and hard links" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bguard")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert home_cases(dir.path())?
+    }
+}
+test "qualified programs retain basename restrictions" { provide { std.sys.Host } { assert executable_cases("/project") } }
+test "script file operands stay fenced" { provide { std.sys.Host } { assert script_cases() } }
+test "parameter allowlist and resolved redirects" { provide { std.sys.Host } { assert variable_cases("/project") } }
+test "each literal loop iteration is checked" { provide { std.sys.Host } { assert loop_cases() } }
+test "only output commands consume checked substitutions" { provide { std.sys.Host } { assert output_cases() } }
+test "api accepts only read requests" { provide { std.sys.Host } { assert api_cases() } }

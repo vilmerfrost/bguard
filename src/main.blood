@@ -274,7 +274,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let a = std.os.args()
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 2.2.0\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 2.2.1\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {
@@ -311,7 +311,7 @@ test "safe exit-status expansion allowed in args only" {
         assert ok2.action == "allow"
         let deny_cmd = evaluate(ToolEvent { command: "$$?", tool_name: "shell" }, p)
         assert deny_cmd.action == "deny"
-        let deny_var = evaluate(ToolEvent { command: "echo $$HOME", tool_name: "shell" }, p)
+        let deny_var = evaluate(ToolEvent { command: "echo $$SECRET_FILE", tool_name: "shell" }, p)
         assert deny_var.action == "deny"
     }
 }
