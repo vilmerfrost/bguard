@@ -1,0 +1,104 @@
+namespace bguard
+
+test "ANSI and quote fragments produce real argument boundaries" {
+    let v = parse_shell(r#"g\it p"us"h $'\055\x66'"#)?
+    assert v.len() == 1
+    assert v[0].argv[0] == "git"
+    assert v[0].argv[1] == "push"
+    assert v[0].argv[2] == "-f"
+    assert parse_shell("echo 'a b' \"\"")?[0].argv.len() == 3
+}
+
+test "pipeline list subshell and redirection structure" {
+    let v = parse_shell("CI=1 cat < input | (head -1 && true); pwd")?
+    assert v.len() == 4
+    assert v[0].assignments[0] == "CI=1"
+    assert v[0].redirects[0] == "input"
+    assert v[0].operator == "|"
+    assert v[1].depth == 1
+    assert v[1].operator == "&&"
+    assert v[3].argv[0] == "pwd"
+}
+
+test "wrappers keep the effective program" {
+    let v = parse_shell("sudo -u nobody timeout -k 1 5 nice -n 2 env FOO=1 nohup command exec git status")?
+    assert v[0].argv[0] == "git"
+    assert v[0].wrappers.len() == 7
+    assert v[0].assignments[0] == "FOO=1"
+    assert parse_shell("xargs -n 2 cat")?[0].dynamic
+}
+
+test "command substitutions preserve nested commands and taint the consumer" {
+    let v = parse_shell(r#"echo "$(pwd)" "#)?
+    assert v[0].argv[0] == "pwd"
+    assert v[1].dynamic
+    assert parse_shell("echo \x60pwd\x60")?[0].depth == 1
+}
+
+test "heredoc is parsed as a shell program when fed to sh" {
+    let v = parse_shell("sh <<'EOF'\ngit status\nEOF\n")?
+    assert v.len() == 2
+    assert v[1].argv[0] == "git"
+}
+
+test "JSON duplicate comparison uses decoded names throughout" {
+    assert duplicates()
+    assert invalid_json(r#"{"command":"ls","cmd":"pwd"}"#)
+    assert invalid_json(r#"{"tool_input":{"command":"ls"},"command":"pwd"}"#)
+    assert invalid_json(r#"{"command":"ls","junk":[true,]}"#)
+    assert invalid_json(r#"{"command":"ls\u0000"}"#)
+}
+
+test "argv is data even when it contains shell punctuation" {
+    let e = normalize(r#"{"argv":["echo","a'b","x;y"]}"#,"codex")?
+    let v = parse_shell(e.command)?
+    assert v.len() == 1
+    assert v[0].argv[1] == "a'b"
+    assert v[0].argv[2] == "x;y"
+}
+
+test "invalid policy schema is never treated as defaults" {
+    for s in ["[[rules]]","[[rules]]\nid='r'\naction='oops'","[[rule]]\nid='a'","[[rules]]\nid='x'\naction='allow'\nmatch_cm='git'"] {
+        assert (try policy_text(s)).is_err()
+    }
+}
+
+test "rules combine by severity across nested commands" {
+    provide { std.sys.Host } {
+        let p = policy_text("[[rules]]\nid='permit'\naction='allow'\n[[rules]]\nid='review'\nmatch_cmd='git'\nmatch_arg='status'\naction='defer'\n[[rules]]\nid='restricted'\nmatch_path_glob='*.csv'\naction='deny'")?
+        assert evaluate(ToolEvent { command: "true && sh -c 'git status'" },p).rule == "review"
+        assert evaluate(ToolEvent { command: "git status; cat data.csv" },p).rule == "restricted"
+        assert evaluate(ToolEvent { command: "git push -f" },p).rule == "git-push"
+        assert evaluate(ToolEvent { command: "gh -R o/r pr merge 7 --admin" },p).rule == "admin-merge"
+        assert evaluate(ToolEvent { command: "cat client.pem" },p).rule == "secret"
+        assert evaluate(ToolEvent { command: "echo ok" },p).rule == "permit"
+    }
+}
+
+test "matching paths and tools is conjunctive" {
+    provide { std.sys.Host } {
+        let p = policy_text("[[rules]]\nid='records'\naction='deny'\nmatch_tool='Read'\nmatch_path_glob='*.csv'")?
+        assert evaluate(ToolEvent { tool_name: "Read", file_path: "data.csv" },p).rule == "records"
+        assert evaluate(ToolEvent { tool_name: "Write", file_path: "data.csv" },p).action == "allow"
+    }
+}
+
+test "CLI rejects missing and repeated switches" {
+    assert (try options(["check","--policy"])).is_err()
+    assert (try options(["check","--json","--json"])).is_err()
+    assert (try options(["check","--provider","other"])).is_err()
+    assert (try options(["check","--polciy","rules.toml"])).is_err()
+}
+
+test "provider parity and redacted hook output" {
+    provide { std.sys.Host } {
+        assert parity()
+        let v = evaluate(ToolEvent { command: "cat prod.env" },Policy {})
+        for name in ["claude","codex","mcp","cursor","muse","droid","antigravity"] {
+            let raw = response(v,name)
+            assert raw.contains("deny")
+            assert !raw.contains("prod.env")
+            let _ = object_fields(raw)?
+        }
+    }
+}

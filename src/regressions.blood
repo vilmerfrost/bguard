@@ -1,0 +1,185 @@
+namespace bguard
+
+fn everyday() -> Vec<str> {
+    let message = std.text.repeat("Fix edge cases. ",19)
+    [
+        "blood test 2>&1","blood test >/dev/null 2>&1","echo ok 1>&2",
+        "printf ok >&2","ls 2>&-","cat <&0",
+        "blood check","blood lint","blood build --release",
+        "blood guide std","rg '\\bfn\\b' src","grep 'foo\\|bar' file.txt",
+        "rg --files src","rg -n 'fn main' src","grep -R TODO src",
+        "git commit -m '$message'","cd src && npm test","cd src && ls",
+        "cd . && git status","cd src","npm test",
+        "npm ci","npm run build","npm run lint",
+        "pnpm test","pnpm run dev","pnpm build",
+        "yarn test","yarn lint","yarn install",
+        "bun test","bun run build","bun install",
+        "cargo check","cargo test --workspace","cargo build --release",
+        "cargo fmt --check","cargo clippy","make test",
+        "make -j4","pytest -q","pytest tests/ -x",
+        "git switch main","git switch -c topic","git -C src status",
+        "git -C src diff","git -C src log -1","git --no-pager -C src show HEAD",
+        "git -C . -C src ls-files","git grep -n main","git diff --stat",
+        "git add README.md","git log --oneline -5","git branch --show-current",
+        "gh pr view 123","gh -R owner/repo pr list","gh --repo=owner/repo pr status",
+        "gh --hostname example.org pr view 1","gh -Rowner/repo pr list","CI=1 npm test 2>&1 | tail -10",
+    ]
+}
+
+fn routine_commands() -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bguard")?
+    defer std.r#test.TempDir.close(move dir)?
+    std.sys.Fs.make_dir_all(dir.join("src")?)?
+    let cases = everyday()
+    for cmd in cases {
+        let event = ToolEvent { command: cmd.clone(), cwd: dir.path().clone() }
+        if evaluate(event,Policy {}).action != "allow" { return false }
+    }
+    cases.len() == 60
+}
+
+fn passthrough() -> bool needs { std.sys.Fs } {
+    for s in [r#"{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}"#,
+        r#"{"tool_name":"Write","tool_input":{"file_path":".git/hooks/pre-commit"}}"#,
+        r#"{"tool_name":"Write","tool_input":{"file_path":".claude/settings.json"}}"#,
+        r#"{"tool_name":"Write","tool_input":{"file_path":"bguard.toml"}}"#] {
+        let event = normalize(s,"auto") ?? { return false }
+        let v = evaluate(event,Policy {})
+        if event.provider != "claude" || v.action != "allow" || response(v,"claude") != "{}" || response(v,"cursor") != "{}" { return false }
+    }
+    true
+}
+
+fn forge_verbs() -> bool needs { std.sys.Fs } {
+    for s in ["gh repo delete pr --yes","gh workflow run pr","gh api -X DELETE /repos/o/r --jq pr",
+        "gh -R o/r repo delete pr --yes","gh --repo pr api /repos","gh --hostname pr workflow run pr",
+        "gh repo delete --version","gh --unknown pr list","gh -R pr","gh --repo=owner/repo pr merge 1 --admin"] {
+        if action(s) != "deny" { return false }
+    }
+    action("gh pr view 123") == "allow" && action("gh -R owner/repo pr list") == "allow"
+}
+
+fn program_options() -> bool needs { std.sys.Fs } {
+    for s in ["git grep -Osh term","git -C src grep -O sh","git grep -nOsh term","git grep --open-files-in-pager=sh term",
+        "git grep --open-files-in-pager term","sort --compress-program=sh","sort --compress-program sh",
+        "rg --hostname-bin=sh","rg --hostname-bin sh","rg --pre=sh","rg --pre sh","rg --pre-glob=src",
+        "env CI=1 bash -c 'git grep -Osh term'"] {
+        if action(s) != "deny" { return false }
+    }
+    true
+}
+
+fn trusted_extensions() -> bool needs { std.sys.Fs } {
+    let p = policy_text(r#"[[rules]]
+id="node-test"
+action="allow"
+match_cmd="npm"
+match_arg="test"
+[[rules]]
+id="project"
+action="allow"
+match_cmd="project-tool"
+match_arg="verify"
+[[rules]]
+id="history"
+action="allow"
+match_cmd="git"
+match_arg="whatchanged"
+[[rules]]
+id="quality"
+action="allow"
+match_cmd="pnpm"
+match_arg="quality"
+[[rules]]
+id="unsafe"
+action="allow"
+match_cmd="git"
+match_arg="reset"
+"#) ?? { return false }
+    for cmd in ["project-tool verify","git whatchanged","pnpm quality","pnpm run quality"] {
+        if action(cmd) != "deny" || evaluate(ToolEvent { command: cmd.clone() },p).action != "allow" { return false }
+    }
+    for cmd in ["npm test .env","npm publish test","npm test --script-shell=sh","project-tool verify client.pem",
+        "project-tool erase verify","project-tool verify && unknown","git reset --hard","git push -f whatchanged",
+        "make -j4 clean","make --eval=bad","npm run publish","pnpm run clean quality","git remote -v remove origin",
+        "npm test --script_shell=sh","git --no-pager -C src push --force","git push -f 2>&1",
+        "git switch --discard-changes main","npm test && env CI=1 sh -c 'git push --mirror'"] {
+        if evaluate(ToolEvent { command: cmd.clone() },p).action != "deny" { return false }
+    }
+    evaluate(ToolEvent { command: "npm test" },p).rule == "node-test"
+}
+
+test "everyday commands stay usable" {
+    provide { std.sys.Host } {
+        for cmd in everyday() {
+            if action(cmd) != "allow" { dbg(cmd.clone()); assert false }
+        }
+        assert routine_commands()?
+        for cmd in ["cd src && npm test 2>&1 | tail -10","git -C src --no-pager push origin main","git commit -m push","git switch -d main"] {
+            assert action(cmd) == "allow"
+        }
+    }
+}
+
+test "hook passthrough preserves host approval" {
+    provide { std.sys.Host } {
+        assert passthrough()
+        provide { std.sys.Stdio.Capture } {
+            for s in [r#"{"hook_event_name":"beforeShellExecution","command":"git push origin main"}"#,
+                r#"{"hook_event_name":"preToolUse","tool_name":"Shell","tool_input":{"command":"npm test"}}"#,
+                r#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"npm test"}}"#] {
+                let b = std.bytes.Bytes.new()
+                b.push_str(s)
+                assert hook(Options { mode: "check" },Policy {},b) == 0
+            }
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "{}\n{}\n{}\n"
+        }
+        let explicit = policy_text("[[rules]]\nid='local'\naction='allow'\nmatch_cmd='npm'\nmatch_arg='test'")?
+        let allowed = evaluate(ToolEvent { command: "npm test" },explicit)
+        assert allowed.rule == "local"
+        assert response(allowed,"claude") == "{}" && response(allowed,"cursor") == "{}"
+        let v = deny("blocked","private")
+        let m = object_fields(response(v,"cursor"))?
+        assert m.get("permission")? == "\"deny\""
+        assert m.contains("user_message") && m.contains("agent_message")
+        assert response(v,"claude").contains("\"permissionDecision\":\"deny\"")
+    }
+}
+
+test "forge verb is positional" { provide { std.sys.Host } { assert forge_verbs() } }
+test "external program flags stay blocked" { provide { std.sys.Host } { assert program_options() } }
+test "trusted rules extend only their own commands" { provide { std.sys.Host } { assert trusted_extensions() } }
+
+test "descriptor redirects preserve command and file boundaries" {
+    let c = parse_shell("cmd >/dev/null 2>&1 3<&0 1>&2 >&2 2>&-")?[0]
+    assert c.argv.len() == 1
+    assert c.redirect_ops.len() == 6
+    assert c.redirect_ops[1] == "2>&1"
+    assert c.redirects.len() == 1 && c.redirects[0] == "/dev/null"
+    assert parse_shell("echo '2'>out")?[0].argv[1] == "2"
+    provide { std.sys.Host } {
+        for cmd in ["cat 2>&","cat <&file","cat 2>&1bad","cat 2>&1 <.env","cat 2>&1 && git push -f",
+            "git 2>&1 push --force","cat 3<client.pem","cat 'dir\\.env'","'g\\it' status","cat '\\.env'",
+            "cat 2>&1 | cat credentials.json","cat 2>&1 >.env"] {
+            assert action(cmd) == "deny"
+        }
+        let long = std.text.repeat("a",300)
+        assert action("cat $long.pem") == "deny"
+        assert action("cat $long/.env") == "deny"
+        assert action("git commit -m '$long'") == "allow"
+    }
+}
+
+test "working directory changes preserve link checks and shell scope" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bguard")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.make_dir_all(dir.join("src")?)?
+        std.sys.write_text(dir.join("src/.env")?,"fixture")?
+        std.sys.Fs.symlink(".env",dir.join("src/notes")?)?
+        for cmd in ["cd src && cat notes","git -C src add notes","cd src && sh -c 'cat notes'","cd src && (cat notes)","eval 'cd src' && cat notes"] {
+            assert evaluate(ToolEvent { cwd: dir.path().clone(), command: cmd.clone() },Policy {}).action == "deny"
+        }
+        assert evaluate(ToolEvent { cwd: dir.path().clone(), command: "(cd src && pwd) && cat notes" },Policy {}).action == "allow"
+    }
+}

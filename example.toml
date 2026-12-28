@@ -1,0 +1,48 @@
+[[rules]]
+id = "review-publish"
+match_cmd = "git"
+match_arg = "push"
+action = "defer"
+reason = "Review the destination before publishing."
+
+[[rules]]
+id = "private-records"
+match_path_glob = "*.csv"
+action = "deny"
+reason = "Records stay local."
+
+# Only extend trusted tools. Each command in a chain must pass separately.
+[[rules]]
+id = "project-verify"
+match_cmd = "project-tool"
+match_arg = "verify"
+action = "allow"
+
+[[tests]]
+cmd = "project-tool verify"
+expect = "allow"
+
+[[tests]]
+cmd = "project-tool remove verify"
+expect = "deny"
+
+[[tests]]
+cmd = "project-tool verify client.pem"
+expect = "deny"
+
+[[tests]]
+cmd = "git status"
+expect = "allow"
+
+[[tests]]
+cmd = "git push origin feature"
+expect = "defer"
+
+[[tests]]
+cmd = "git push --mirror"
+expect = "deny"
+
+[[tests]]
+tool = "Read"
+file = "records.csv"
+expect = "deny"

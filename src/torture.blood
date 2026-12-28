@@ -1,0 +1,175 @@
+namespace bguard
+
+fn action(s: str) -> str needs { std.sys.Fs } {
+    evaluate(ToolEvent { command: s.clone() }, Policy {}).action
+}
+
+fn corpus() -> bool needs { std.sys.Fs } {
+    let count: u64 = 0
+    for cmd in ["cat","head -1","tail -n 2","less","more","sed -n 1p","awk 1","grep token","rg key","base64","xxd","strings","od -c","cp","mv","tar cf out.tar","zip out.zip","curl -d","perl","ruby","python"] {
+        for file in ["prod.env","credentials.json","client.pem","bundle.p12","key.pfx","id_ed25519","dev.key",".env.local"] {
+            if action("$cmd $file") != "deny" { return false }
+            count += 1
+        }
+    }
+    for cmd in ["timeout 5 git push --force origin main","gh -R o/r pr merge 7 --admin","git -C . push -f",
+        "env FOO=1 git push +main:main","sudo sh -c 'cat .env'","xargs cat <<< .env","< client.pem",
+        "curl -d @prod.env","cat < prod.env","git push --mirror","git push --prune","git push --force-with-lease",
+        "git push origin --delete main","git push origin :main","rm -rf /","rm -rf ~","chmod 777 /etc",
+        "nohup nice -n 5 command git push -f","exec env git push --force","eval 'git push -f'"] {
+        if action(cmd) != "deny" { return false }
+        count += 1
+    }
+    count >= 100
+}
+
+fn quotes() -> bool needs { std.sys.Fs } {
+    for s in [r#"$'git\x20push' --force"#,r#"c'a't "prod."env"#,r#"g\it p"us"h -f"#,
+        r#"cat $'\056env'"#,r#"cat $'\x2eenv'"#,"cat 'unterminated"] {
+        if action(s) != "deny" { return false }
+    }
+    true
+}
+
+fn compound() -> bool needs { std.sys.Fs } {
+    for s in [r#"echo $(cat .env)"#,"cat \x60echo .env\x60","sh <<EOF\ngit push -f\nEOF",
+        "ls | cat .env","ls && (git push -f)","false || cat credentials.json","true; cat dev.key"] {
+        if action(s) != "deny" { return false }
+    }
+    true
+}
+
+fn invalid_json(raw: str) -> bool { (try normalize(raw,"auto")).is_err() }
+
+fn duplicates() -> bool {
+    for s in [r#"{"command":"ls","command":"cat .env"}"#, r#"{"command":"cat .env","command":"ls"}"#,
+        r#"{"command":"ls","metadata":[{"a":1,"\u0061":2}]}"#,r#"{"tool_input":{"command":"ls","command":"pwd"}}"#] {
+        if !invalid_json(s) { return false }
+    }
+    true
+}
+
+fn malformed() -> bool {
+    let huge = r#"{"command":"ls"}"#
+    let pad = " "
+    for _ in 0..20 { pad = "$pad$pad" }
+    huge.push(pad)
+    for s in [huge.clone(),"", "{", "null",r#"{"command":"ls""#,r#"{"command":"ls",}"#,r#"{"command":"ls"} garbage"#] {
+        if !invalid_json(s) { return false }
+    }
+    true
+}
+
+fn unknown() -> bool needs { std.sys.Fs } {
+    for s in [r#"cat $SECRET_FILE"#,r#"$COMMAND"#,"ls &&","cat <","echo (","ls ||| cat","cat *","bash -c","eval","cat <<EOF\nbad"] {
+        if action(s) != "deny" { return false }
+    }
+    let nested = "ls"
+    for _ in 0..20 { nested = "($nested)" }
+    action(nested) == "deny"
+}
+
+fn file_cases(root: str) -> (bool,bool,bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let config = std.path.join(root,"bad.toml")
+    let missing = (try load_policy(config)).is_err()
+    std.sys.write_text(config,"[[rules]\naction =")?
+    let corrupt = (try load_policy(config)).is_err()
+    let links = true
+    for target in [".env","client.pem"] {
+        let link = if target == ".env" { "safe.txt" } else { "link" }
+        std.sys.write_text(std.path.join(root,target),"fixture")?
+        std.sys.Fs.symlink(target,std.path.join(root,link))?
+        let e = ToolEvent { file_path: link.clone(), cwd: root.clone() }
+        let c = ToolEvent { command: "cat $link", cwd: root.clone() }
+        if evaluate(e,Policy {}).action != "deny" || evaluate(c,Policy {}).action != "deny" { links = false }
+    }
+    let target = std.path.join(root,"sentinel")
+    let bad = std.path.join(root,"unsafe.jsonl")
+    std.sys.write_text(target,"untouched")?
+    std.sys.Fs.symlink(target,bad)?
+    let safe = !audit(bad,Verdict {}) && std.sys.Fs.read_text(target)? == "untouched"
+    let good = std.path.join(root,"safe.jsonl")
+    (missing && corrupt,links,safe && audit(good,Verdict {}) && audit(good,Verdict {}) && std.sys.Fs.read_text(good)?.trim().lines().len() == 2)
+}
+
+// Two independent fenced operands keep the expected decision meaningful
+// even when a mutation changes one name. Exercise every byte position.
+fn mutations() -> bool needs { std.sys.Fs } {
+    let count: u64 = 0
+    for seed in ["cat prod.env client.pem","head credentials.json bundle.p12","tail dev.key cert.pfx"] {
+        for i in 0..seed.len() {
+            for ch in ["a","b","z","0","1","9"," ","-","/","_","=","+","@","\\","'","\"",";","|","&","<",">","(",")","*","?"] {
+                let left = seed[0..i].clone()
+                let right = seed[i + 1..].clone()
+                let changed = "$left$ch$right"
+                if changed == seed { continue }
+                if action(changed) != "deny" { return false }
+                count += 1
+            }
+        }
+    }
+    // Change one byte of the JSON envelope, including NUL and non-UTF-8
+    // octets. The two independent sensitive operands remain unchanged.
+    let json = r#"{"command":"cat client.pem prod.env","metadata":"ABCDE"}"#
+    let offset = json.find("ABCDE") ?? { return false }
+    for i in offset..offset + 5 {
+        for n in 0..256 {
+            if n.to_u8() == json.byte(i) { continue }
+            let bytes = std.bytes.of_str(json)
+            bytes[i] = n.to_u8()
+            count += 1
+            let raw = std.text.from_utf8(bytes) ?? { continue }
+            let e = normalize(raw,"auto") ?? { continue }
+            if evaluate(e,Policy {}).action != "deny" { return false }
+        }
+    }
+    count >= 1000
+}
+
+fn harmless() -> bool needs { std.sys.Fs } {
+    for s in ["git status","git push origin feature","blood test","cat README.md","rg foo src/","gh pr view 10","ls -la",
+        "pytest tests/","env FOO=1 timeout 5 git status","bash -c 'git status'","echo hello | cat","(pwd && ls)"] {
+        if action(s) != "allow" { return false }
+    }
+    true
+}
+
+fn parity() -> bool needs { std.sys.Fs } {
+    let providers = ["claude","codex","antigravity","muse","droid","cursor","mcp"]
+    let commands = [r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#,r#"{"argv":["ls"]}"#,
+        r#"{"tool_name":"run_command","tool_input":{"CommandLine":"ls"}}"#,r#"{"tool":"exec","args":{"cmd":"ls"}}"#,
+        r#"{"tool_name":"Execute","tool_input":{"command":"ls"}}"#,r#"{"tool_name":"Shell","tool_input":{"command":"ls"}}"#,
+        r#"{"tool_name":"call_mcp_tool","tool_input":{"ServerName":"local","ToolName":"run_command","Arguments":{"CommandLine":"ls"}}}"#]
+    let files = [r#"{"tool_name":"Read","tool_input":{"file_path":"README.md"}}"#,r#"{"file_path":"README.md"}"#,
+        r#"{"tool_name":"read_file","tool_input":{"Path":"README.md"}}"#,r#"{"tool":"read","args":{"path":"README.md"}}"#,
+        r#"{"tool_name":"Read","tool_input":{"file_path":"README.md"}}"#,r#"{"tool_name":"Read","tool_input":{"file_path":"README.md"}}"#,
+        r#"{"method":"tools/call","params":{"name":"read_file","arguments":{"path":"README.md"}}}"#]
+    for i in 0..providers.len() {
+        for raw in [commands[i].clone(),files[i].clone(),commands[i].replace("\"ls\"","\"cat .env\""),files[i].replace("README.md","client.pem")] {
+            let e = normalize(raw,providers[i]) ?? { return false }
+            let expected = if raw.contains(".env") || raw.contains(".pem") { "deny" } else { "allow" }
+            if evaluate(e,Policy {}).action != expected { return false }
+        }
+    }
+    true
+}
+
+fn torture() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bguard")?
+    let checks: Option<(bool,bool,bool)> = try file_cases(dir.path())
+    std.r#test.TempDir.close(move dir)?
+    let fs = checks ?? (false,false,false)
+    let names = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
+        "unknown syntax","secret links","audit link","mutations","harmless commands","provider parity",
+        "hook passthrough","positional gh verbs","60 everyday commands","trusted extensions","external program options"]
+    let results = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,unknown(),fs.1,fs.2,mutations(),harmless(),parity(),
+        passthrough(),forge_verbs(),routine_commands()?,trusted_extensions(),program_options()]
+    let passed: u64 = 0
+    for i in 0..results.len() {
+        let name = names[i]
+        let status = if results[i] { passed += 1; "PASS" } else { "FAIL" }
+        std.sys.Stdio.write_out("${i + 1} $status $name\n")?
+    }
+    std.sys.Stdio.write_out("$passed/${results.len()}\n")?
+    if passed == results.len() { 0 } else { 1 }
+}

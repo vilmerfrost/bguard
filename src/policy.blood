@@ -1,0 +1,388 @@
+namespace bguard
+
+pub struct Rule {
+    id: str = "", action: str = "", reason: str = "", tool: str = "",
+    cmd: str = "", arg: str = "", glob: str = "",
+}
+
+pub struct Policy {
+    rules: Vec<Rule> = [],
+    cases: Vec<ToolEvent> = [],
+}
+
+@derive(std.Json)
+pub struct Verdict {
+    action: str = "allow",
+    rule: str = "default",
+    reason: str = "recognized operation",
+    commands: Vec<Command> = [],
+}
+
+fn deny(id: str, reason: str) -> Verdict {
+    Verdict { action: "deny", rule: id.clone(), reason: reason.clone() }
+}
+
+fn table(value: toml.Value) -> Map<str,str> fails { Invalid } {
+    let .Table { entries } = value else { fail Invalid {} }
+    let m = Map.new<str,str>()
+    for entry in entries {
+        let .Str { v } = entry.value else { fail Invalid {} }
+        if v.trim() == "" || v.len() > 4096 || std.text.find_byte_in(v,0,v.len(),0) < v.len() { fail Invalid {} }
+        m.insert(entry.key.clone(),v.clone())
+    }
+    m
+}
+
+fn policy_text(s: str) -> Policy fails { Invalid } {
+    if s.len() > 1048576 { fail Invalid {} }
+    let doc = try { toml.parse(s)? } catch { _ => fail Invalid {} }
+    let .Table { entries } = doc else { fail Invalid {} }
+    let policy = Policy {}
+    let ids = Set.new<str>()
+    for entry in entries {
+        let .Array { items } = entry.value else { fail Invalid {} }
+        if items.len() > 1024 || !one(entry.key, ["rules","tests"]) { fail Invalid {} }
+        for item in items {
+            let m = table(item)?
+            if entry.key == "rules" {
+                for k in m.keys_view() {
+                    if !one(k, ["id","action","reason","match_tool","match_cmd","match_arg","match_path_glob"]) { fail Invalid {} }
+                }
+                let r = Rule {
+                    id: m.get("id") ?? "", action: m.get("action") ?? "", reason: m.get("reason") ?? "",
+                    tool: m.get("match_tool") ?? "", cmd: m.get("match_cmd") ?? "",
+                    arg: m.get("match_arg") ?? "", glob: m.get("match_path_glob") ?? "",
+                }
+                if r.id == "" || !ids.insert(r.id.clone()) || !one(r.action, ["allow","deny","defer"]) { fail Invalid {} }
+                policy.rules.push(move r)
+            } else {
+                for k in m.keys_view() {
+                    if !one(k, ["name","cmd","command","file","file_path","tool","cwd","expect","expected"]) { fail Invalid {} }
+                }
+                let cmd = pick(m, ["cmd","command"])?
+                let file = pick(m, ["file","file_path"])?
+                let expected = pick(m, ["expect","expected"])?
+                if !one(expected, ["deny","allow","defer"]) || (cmd == "" && file == "") { fail Invalid {} }
+                let tool = if cmd == "" { "file" } else { "shell" }
+                policy.cases.push(ToolEvent { command: cmd.clone(), file_path: file.clone(), expected: expected.clone(),
+                    tool_name: m.get("tool") ?? tool.clone(), cwd: m.get("cwd") ?? "." })
+            }
+        }
+    }
+    policy
+}
+
+fn load_policy(path: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
+    let file = if path != "" { path.clone() } else { "bguard.toml" }
+    if path == "" {
+        let exists = try { std.sys.Fs.exists(file)? } catch { _ => fail Invalid {} }
+        if !exists { return Policy {} }
+    }
+    let st = std.sys.Fs.stat(file) ?? { fail Invalid {} }
+    if !(st.kind is .File) || st.len > 1048576 { fail Invalid {} }
+    let s = try { std.sys.Fs.read_text(file)? } catch { _ => fail Invalid {} }
+    policy_text(s)?
+}
+
+fn fence() -> bsafe.fence.FencePolicy {
+    bsafe.fence.FencePolicy { extra_deny_globs: [".env*","*.pfx","*.p12","*.pem","*.key"] }
+}
+
+// Missing leaf names are common for writes and non-path arguments. Walk the
+// existing prefix as well, so a dangling link never becomes a missing leaf.
+fn safe_path(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if path.len() > 4096 || path.contains("\\") { return false }
+    inspect_path(root,path,false)
+}
+
+// A command word can be prose or a regex. Still fence its spelling (including
+// backslash-separated components) and inspect real links before treating a
+// name-too-long error as text. File events and redirects stay strict.
+fn inspect_path(root: str, path: str, text: bool) -> bool needs { std.sys.Fs } {
+    if path == "" { return true }
+    if path.starts_with("~") || path.replace("\\","/").split("/").contains("..") { return false }
+    let absolute = path.starts_with("/")
+    let base = if absolute { "/" } else { root.clone() }
+    let rel = if absolute { path[1..].clone() } else { path.clone() }
+    if rel == "" || rel == "." { return true }
+    let policy = fence()
+    if !(bsafe.fence.check_path(policy,rel) is .Allow) { return false }
+    let prefix = ""
+    for part in rel.split("/") {
+        if part == "" || part == "." { continue }
+        prefix = std.path.join(prefix, part)
+        let full = std.path.join(base,prefix)
+        let st = try { std.sys.Fs.stat(full)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if text && kind is .Other { code } { return code == std.os.ENAMETOOLONG }
+                return kind is .NotFound
+            }
+        }
+        if st.kind is .Symlink {
+            let resolved = bsafe.pinned.resolve_safe(policy,base,prefix) ?? { return false }
+            if !(bsafe.fence.check_path(policy,resolved.path) is .Allow) { return false }
+            if resolved.stat.kind is .File && resolved.stat.nlink > 1 { return false }
+        }
+        if st.kind is .File && st.nlink > 1 { return false }
+    }
+    true
+}
+
+fn operand(w: str) -> str {
+    let pos = w.find("=") ?? w.len()
+    let val = if pos == w.len() { w.clone() } else { w[pos + 1..].clone() }
+    if val.starts_with("@") { return val[1..].clone() }
+    val
+}
+
+fn safe_argument(root: str, w: str) -> bool needs { std.sys.Fs } {
+    if !inspect_path(root,w,true) { return false }
+    let part = operand(w)
+    if w.contains(":") {
+        for piece in w.split(":") { if !inspect_path(root,operand(piece),true) { return false } }
+    }
+    if w != part && !inspect_path(root,part,true) { return false }
+    if w.starts_with("-") && !w.starts_with("--") && w.len() > 2 && w.is_char_boundary(2) {
+        if !inspect_path(root,operand(w[2..].clone()),true) { return false }
+    }
+    true
+}
+
+fn risky_push(a: Vec<str>, verb: u64) -> bool {
+    for i in verb + 1..a.len() {
+        let w = a[i]
+        if w.starts_with("+") || w.starts_with(":") { return true }
+        if w.starts_with("-") && !one(w, ["--","-u","--set-upstream","--tags","--follow-tags","-v","-q","--verbose","--quiet","--dry-run","-n","--atomic","--porcelain","--progress","--no-progress"]) { return true }
+    }
+    false
+}
+
+// Only a command-specific allow can extend the vocabulary. A selector for a
+// verb must match its actual position, never a later operand or sibling call.
+fn extends_command(p: Policy, e: ToolEvent, c: Command, verb: u64) -> bool {
+    let name = base_name(c.argv[0])
+    for r in p.rules {
+        if r.action != "allow" || r.cmd != name { continue }
+        if r.arg == "" {
+            if verb != 0 { continue }
+        } else {
+            let at: u64 = if verb == 0 { 1 } else { verb }
+            if at >= c.argv.len() || c.argv[at] != r.arg { continue }
+        }
+        if matches(r,e,c) { return true }
+    }
+    false
+}
+
+fn directory_path(root: str, dir: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    if dir == "" || dir == "." { return root.clone() }
+    if !safe_path(root,dir) { fail Invalid {} }
+    let path = std.sys.Fs.resolve(std.path.join(root,dir)) ?? { fail Invalid {} }
+    if !(bsafe.fence.check_path(fence(),path) is .Allow) { fail Invalid {} }
+    let st = std.sys.Fs.stat(path) ?? { fail Invalid {} }
+    if !(st.kind is .Dir) { fail Invalid {} }
+    path
+}
+
+fn risky_git_option(verb: str, flag: str) -> bool {
+    let short = flag.starts_with("-") && !flag.starts_with("--")
+    if verb == "grep" { return flag.starts_with("--open-files-in-pager") || (short && flag.contains("O")) }
+    if one(verb, ["branch","tag","switch"]) {
+        if flag.starts_with("--force") || flag.starts_with("--delete") || flag == "--discard-changes" { return true }
+        if short && (flag.starts_with("-f") || flag.starts_with("-C")) { return true }
+        if verb != "switch" && short && (flag.contains("d") || flag.contains("D")) { return true }
+    }
+    false
+}
+
+fn git_command(c: Command, root: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs } {
+    let a = c.argv
+    let dir = root.clone()
+    let i: u64 = 1
+    while i < a.len() {
+        let w = a[i]
+        if w == "-C" {
+            if i + 1 >= a.len() { break }
+            dir = directory_path(dir,a[i + 1]) ?? { return deny("cwd","unsafe git directory") }
+            i += 2
+            continue
+        }
+        if one(w, ["--version","--help","-h","-v"]) && i + 1 == a.len() { return Verdict {} }
+        if one(w, ["--no-pager","--no-optional-locks","--literal-pathspecs"]) { i += 1; continue }
+        if w.starts_with("-") || one(w, ["reset","clean","rm","restore","config","alias","filter-branch","update-ref","reflog","rebase","checkout","worktree","submodule"]) { break }
+        if w == "push" && risky_push(a,i) { return deny("git-push","forced or deleting push") }
+        let remote_verb = w == "remote"
+        for j in i + 1..a.len() {
+            let flag = a[j]
+            if dir != root && !safe_argument(dir,flag) { return deny("secret","unsafe git argument") }
+            if risky_git_option(w,flag) { return deny("git-option","unsafe git option") }
+            if remote_verb && !flag.starts_with("-") {
+                if !one(flag, ["show","get-url"]) { return deny("git-remote","unsupported remote change") }
+                remote_verb = false
+            }
+        }
+        if one(w, ["status","diff","show","log","branch","rev-parse","ls-files","ls-tree","describe","remote","shortlog",
+            "push","version","blame","grep","tag","fetch","add","commit","switch","rev-list","diff-tree","cat-file",
+            "merge-base","show-ref","check-ignore"]) || extends_command(p,e,c,i) { return Verdict {} }
+        break
+    }
+    deny("unknown","unsupported git invocation")
+}
+
+fn gh_command(c: Command, p: Policy, e: ToolEvent) -> bool {
+    let a = c.argv
+    let i: u64 = 1
+    while i < a.len() {
+        let w = a[i]
+        if one(w, ["-R","--repo","--hostname"]) {
+            if i + 1 >= a.len() || a[i + 1] == "" || a[i + 1].starts_with("-") { return false }
+            i += 2
+            continue
+        }
+        if (w.starts_with("--repo=") && w.len() > 7) || (w.starts_with("--hostname=") && w.len() > 11) ||
+            (w.starts_with("-R") && w.len() > 2) { i += 1; continue }
+        if one(w, ["--version","--help","-h"]) { return i + 1 == a.len() }
+        if w == "pr" { return true }
+        if w.starts_with("-") || one(w, ["api","repo","workflow","alias","auth","extension","secret","ssh-key","gpg-key"]) { return false }
+        return extends_command(p,e,c,i)
+    }
+    false
+}
+
+fn external_option(name: str, w: str) -> bool {
+    if w.starts_with("--pre=") || w == "--pre" || w == "--ext-diff" || w.starts_with("--exec") ||
+        w.starts_with("--upload-pack") || w.starts_with("--receive-pack") || w.starts_with("--filter=") { return true }
+    if name == "rg" { return w.starts_with("--pre") || w.starts_with("--hostname-bin") }
+    if name == "sort" { return w.starts_with("--compress-program") }
+    if name == "make" {
+        return w.starts_with("--eval") || w.starts_with("-E") || w.starts_with("--file") ||
+            w.starts_with("--makefile") || w.starts_with("-f") || w.contains("=")
+    }
+    if one(name, ["npm","pnpm","yarn","bun","cargo"]) {
+        return one(w, ["-e","-c","-f"]) || w.starts_with("--eval") || w.replace("_","-").starts_with("--script-shell") ||
+            w.starts_with("--config") || w.starts_with("--force")
+    }
+    false
+}
+
+fn destructive_task(w: str) -> bool {
+    one(w, ["publish","unpublish","remove","rm","uninstall","delete","destroy","clean","distclean","purge","exec",
+        "x","dlx","eval","login","logout","config","owner","yank"])
+}
+
+fn developer_command(c: Command, p: Policy, e: ToolEvent) -> bool {
+    let a = c.argv
+    let name = base_name(a[0])
+    if a.len() < 2 { return name == "make" }
+    let w = a[1]
+    if name == "make" {
+        for arg in a { if destructive_task(arg) { return false } }
+        return true
+    }
+    if one(w, ["--version","-v","-V","--help","-h"]) { return a.len() == 2 }
+    if destructive_task(w) || w.starts_with("-") { return false }
+    if w == "help" { return true }
+    if name == "cargo" {
+        return one(w, ["check","test","build","fmt","clippy","doc","bench","tree","metadata","version","run"]) || extends_command(p,e,c,1)
+    }
+    if w == "run" || w == "run-script" {
+        if a.len() == 2 { return true }
+        if destructive_task(a[2]) || a[2].starts_with("-") { return false }
+        return one(a[2], ["build","test","lint","format","check","typecheck","dev","start","test:unit","test:e2e","build:prod"]) ||
+            extends_command(p,e,c,2)
+    }
+    return one(w, ["test","t","build","lint","format","check","typecheck","dev","start","install","ci","list","ls","audit","outdated","why","version"]) ||
+        extends_command(p,e,c,1)
+}
+
+fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs } {
+    let a = c.argv
+    let root = directory_path(cwd,c.directory) ?? { return deny("cwd","unsafe shell directory") }
+    for w in c.wrapper_args {
+        if !safe_argument(root,w) { return deny("secret","unsafe wrapper argument") }
+    }
+    for target in c.redirects {
+        if !safe_path(root,target) || !safe_argument(root,target) { return deny("secret","unsafe redirection") }
+    }
+    for env in c.assignments {
+        if !safe_argument(root,env) || !env.starts_with("FOO=") && !env.starts_with("LANG=") && !env.starts_with("LC_ALL=") &&
+            !env.starts_with("CI=") && !env.starts_with("TERM=") { return deny("environment","untrusted environment") }
+    }
+    if a.is_empty() { return deny("syntax","missing executable") }
+    let name = base_name(a[0])
+    if name == "gh" && a.contains("merge") {
+        for w in a { if w.starts_with("--adm") { return deny("admin-merge","admin merge") } }
+    }
+    if one(name, ["rm","chmod","rmdir","unlink","chown","dd","mkfs","shred"]) { return deny("destructive","removal or permission change") }
+    if name == "cd" && (a.len() != 2 || !safe_path(root,a[1])) { return deny("cwd","unsafe shell directory") }
+    if !safe_path(root,a[0]) { return deny("secret","unsafe executable") }
+    for w in a {
+        if !safe_argument(root,w) { return deny("secret","unsafe argument or link") }
+        if external_option(name,w) { return deny("dynamic","external program option") }
+    }
+    if c.dynamic { return deny("dynamic","runtime arguments cannot be resolved") }
+    if name == "git" {
+        return git_command(c,root,p,e)
+    } else if name == "gh" {
+        if !gh_command(c,p,e) { return deny("unknown","unsupported forge invocation") }
+    } else if one(name, ["npm","pnpm","yarn","bun","cargo","make"]) {
+        if !developer_command(c,p,e) { return deny("unknown","unsupported developer command") }
+    } else if !one(name, ["cd","blood","pytest","ls","cat","head","tail","less","more","grep","rg","base64","xxd","od","strings","wc","sort","uniq","cut","echo","printf","pwd","true","false","date","whoami","uname","which","stat","file","diff","sh","dash","bash","zsh","ksh","eval"]) && !extends_command(p,e,c,0) {
+        return deny("unknown","unsupported executable")
+    }
+    Verdict {}
+}
+
+fn glob_matches(pattern: str, path: str) -> bool {
+    if path == "" { return false }
+    let p = bsafe.fence.FencePolicy { extra_deny_globs: [pattern.clone()] }
+    !(bsafe.fence.check_path(p,path) is .Allow)
+}
+
+fn matches(r: Rule, e: ToolEvent, c: Command) -> bool {
+    if r.tool != "" && r.tool != e.tool_name { return false }
+    if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) { return false }
+    if r.arg != "" {
+        if c.argv.len() < 2 { return false }
+        let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
+        if !found { return false }
+    }
+    if r.glob == "" || glob_matches(r.glob,e.file_path) { return true }
+    for w in c.argv { if glob_matches(r.glob,operand(w)) { return true } }
+    for w in c.redirects { if glob_matches(r.glob,w) { return true } }
+    false
+}
+
+fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sys.Fs } {
+    if e.cwd.len() > 4096 || !(bsafe.fence.check_path(fence(),e.cwd) is .Allow) { return deny("cwd","unsafe working directory") }
+    let root = try { std.sys.Fs.resolve(e.cwd)? } catch { std.sys.IoError { .. } => return deny("cwd","unresolved working directory") }
+    let st = std.sys.Fs.stat(root) ?? { return deny("cwd","unavailable working directory") }
+    if !(st.kind is .Dir) { return deny("cwd","expected a directory") }
+    if !(bsafe.fence.check_path(fence(),root) is .Allow) { return deny("cwd","unsafe working directory") }
+    if !safe_path(root,e.file_path) { return deny("secret","unsafe file or link") }
+    for c in cmds {
+        let v = hard(c,root,p,e)
+        if v.action == "deny" { return v }
+    }
+    let best = Verdict {}
+    for r in p.rules {
+        let hit = cmds.is_empty() && matches(r,e,Command {})
+        for c in cmds { if matches(r,e,c) { hit = true; break } }
+        if hit {
+            let v = Verdict { action: r.action.clone(), rule: r.id.clone(), reason: r.reason.clone() }
+            if v.action == "deny" { return v }
+            if best.rule == "default" || v.action == "defer" { best = move v }
+        }
+    }
+    best
+}
+
+pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs } {
+    let cmds = Vec.new<Command>()
+    if e.command != "" {
+        cmds = try { parse_shell(e.command)? } catch { Invalid {} => return deny("syntax","unresolved shell syntax") }
+    } else if e.file_path == "" { return deny("event","empty event") }
+    let result = decide(e,p,cmds)
+    result.commands = move cmds
+    result
+}

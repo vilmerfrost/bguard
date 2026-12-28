@@ -1,0 +1,67 @@
+namespace bguard
+
+test "stream isolation after a malformed record" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.CaptureControl.feed_text("{\"command\":\"ls\"}\n{\n{\"command\":\"pwd\"}\n")
+            assert stream(Options { mode: "check", stream: true },Policy {})? == 2
+            let lines = std.sys.Stdio.CaptureControl.stdout_text()?.trim().lines()
+            assert lines.len() == 3
+            assert lines[0].contains("allow")
+            assert lines[1].contains("deny")
+            assert lines[2].contains("allow")
+        }
+    }
+}
+
+test "stream never accepts an incomplete final record" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.CaptureControl.feed_text("{\"command\":\"ls\"}")
+            assert stream(Options { mode: "check", stream: true },Policy {})? == 2
+            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("deny")
+        }
+    }
+}
+
+test "auto detects native hook discriminators" {
+    assert normalize(r#"{"hook_event_name":"preToolUse","tool_name":"Shell","tool_input":{"command":"ls"}}"#,"auto")?.provider == "cursor"
+    assert normalize(r#"{"tool_name":"Read","tool_input":{"file_path":"README.md"}}"#,"auto")?.provider == "claude"
+    assert normalize(r#"{"command":["git","status"],"provider":"codex"}"#,"auto")?.provider == "codex"
+    assert invalid_json(r#"{"method":"unknown","params":{"command":"ls"}}"#)
+    assert invalid_json(r#"{"tool_name":"Read","tool_input":{"command":"pwd"}}"#)
+    assert invalid_json(r#"{"argv":"ls"}"#)
+    let e = normalize(r#"{"tool_name":"mcp__local__read_file","tool_input":{"path":"README.md"}}"#,"codex")?
+    assert e.tool_name == "read_file"
+    assert e.file_path == "README.md"
+}
+
+test "explicit policy schema and inline cases" {
+    provide { std.sys.Host } {
+        let p = load_policy("example.toml")?
+        assert p.cases.len() == 7
+        for e in p.cases { assert evaluate(e,p).action == e.expected }
+    }
+}
+
+test "a custom allow cannot override hard restrictions" {
+    provide { std.sys.Host } {
+        let p = policy_text("[[rules]]\nid='everything'\naction='allow'")?
+        for s in ["git -C repo push --force","echo ok; sudo sh -c 'git push --mirror'","cat client.pem","cat < credentials.json","git show HEAD:.env","unknown-command","xargs cat"] {
+            assert evaluate(ToolEvent { command: s.clone() },p).action == "deny"
+        }
+    }
+}
+
+test "defer blocks live calls without losing replay information" {
+    provide { std.sys.Host } {
+        let p = policy_text("[[rules]]\nid='review'\nmatch_cmd='git'\naction='defer'")?
+        let v = evaluate(ToolEvent { command: "git status" },p)
+        let n = Counts {}
+        tally(mut n,v,"allow")
+        assert n.regressions == 1
+        assert n.defer_count == 1
+        assert response(v,"mcp").contains("deny")
+        assert response(v,"claude").contains("deny")
+    }
+}

@@ -1,0 +1,336 @@
+namespace bguard
+
+@derive(std.Json)
+pub struct Command {
+    argv: Vec<str> = [],
+    assignments: Vec<str> = [],
+    redirects: Vec<str> = [],
+    redirect_ops: Vec<str> = [],
+    wrapper_args: Vec<str> = [],
+    wrappers: Vec<str> = [],
+    depth: u64 = 0,
+    directory: str = "",
+    operator: str = "",
+    dynamic: bool = false,
+}
+
+fn peek(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+fn digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    99
+}
+
+fn ansi(s: str, mut i: u64) -> u8 fails { Invalid } {
+    let c = peek(s,i)
+    i += 1
+    if c == '\\' || c == 39 || c == '"' || c == '?' { return c }
+    if c == 'n' { return 10 }
+    if c == 't' { return 9 }
+    if c == 'r' { return 13 }
+    if c == 'a' { return 7 }
+    if c == 'b' { return 8 }
+    if c == 'e' || c == 'E' { return 27 }
+    if c == 'f' { return 12 }
+    if c == 'v' { return 11 }
+    let base: u64 = if c == 'x' { 16 } else { 8 }
+    if base == 8 { i -= 1 }
+    let start = i
+    let n: u64 = 0
+    let count: u64 = if base == 8 { 3 } else { 2 }
+    while i < start + count && digit(peek(s,i)) < base {
+        n = n * base + digit(s.byte(i))
+        i += 1
+    }
+    if i == start || n == 0 || n > 255 { fail Invalid {} }
+    n.to_u8()
+}
+
+fn separator(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '|' || c == '&' || c == ';' ||
+        c == '<' || c == '>' || c == '(' || c == ')'
+}
+
+fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8) -> str fails { Invalid } {
+    let buf = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote == 0 && (separator(b) || b == stop) { break }
+        i += 1
+        if b < 32 && b != 10 && b != 9 { fail Invalid {} }
+        if quote != 0 && (b == quote || (quote == 1 && b == 39)) { quote = 0; continue }
+        if b == '#' && quote == 0 && i == start + 1 { fail Invalid {} }
+        if quote == 39 { buf.push_byte(b); continue }
+        if quote == 1 {
+            if b == '\\' { buf.push_byte(ansi(s, mut i)?) } else { buf.push_byte(b) }
+            continue
+        }
+        if quote == 0 && (b == 39 || b == '"') { quote = b; continue }
+        if b == '\\' {
+            let next = peek(s,i)
+            if next == 0 { fail Invalid {} }
+            if quote == '"' && next != '"' && next != '\\' && next != 36 && next != 96 && next != 10 { buf.push_byte(b) }
+            if next != 10 { buf.push_byte(next) }
+            i += 1
+            continue
+        }
+        if b == 36 && peek(s,i) == 39 && quote == 0 { quote = 1; i += 1; continue }
+        if b == 96 || (b == 36 && peek(s,i) == '(') {
+            let close: u8 = if b == 96 { 96 } else { 41 }
+            if b == 36 { i += 1 }
+            sequence(s, mut i, close, c.depth + 1, c.directory, mut out)?
+            c.dynamic = true
+            buf.push_str("<substitution>")
+            continue
+        }
+        if b == 36 || b == 0 || b == 13 || (quote == 0 && (b == '*' || b == '?' || b == '[' || b == '{' || b == '}' || b == '!')) { fail Invalid {} }
+        buf.push_byte(b)
+    }
+    if i == start || quote != 0 { fail Invalid {} }
+    try { buf.to_str()? } catch { _ => fail Invalid {} }
+}
+
+fn assignment(w: str) -> bool {
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if b == '=' { return i != 0 }
+        if !(b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (i > 0 && digit(b) < 10)) { return false }
+    }
+    false
+}
+
+fn base_name(w: str) -> str { std.path.file_name(w) ?? w.clone() }
+
+fn duration(value: str) -> bool {
+    let point = false
+    let any = false
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if digit(b) < 10 { any = true; continue }
+        if b == '.' && !point { point = true; continue }
+        if i + 1 == value.len() && (b == 's' || b == 'm' || b == 'h' || b == 'd') { break }
+        return false
+    }
+    any
+}
+
+fn wrapped(mut c: Command, mut out: Vec<Command>, body: str) fails { Invalid } {
+    let a = c.argv.clone()
+    let p: u64 = 0
+    while p < a.len() {
+        if c.wrappers.len() + c.depth > 16 { fail Invalid {} }
+        let name = base_name(a[p])
+        if a[p].contains("/") && !one(a[p], ["/bin/$name","/usr/bin/$name","/usr/local/bin/$name","/opt/homebrew/bin/$name"]) { fail Invalid {} }
+        if name == "" || name.contains("\\") || name.contains(" ") || name.contains("\t") || name.contains("\n") { fail Invalid {} }
+        if one(name, ["sh","bash","zsh","dash","ksh","eval"]) {
+            let script = ""
+            if name == "eval" {
+                script = std.text.join(a.slice(p + 1,a.len()), " ")
+            } else if body != "" && p + 1 == a.len() {
+                if c.redirect_ops.len() != 1 { fail Invalid {} }
+                script = body.clone()
+            } else {
+                let j = p + 1
+                while j < a.len() && a[j].starts_with("-") {
+                    let flag = a[j]
+                    j += 1
+                    if one(flag, ["-c","-lc","-ec","-xc","-cl","-ic","-euc","-uc","-ex","-eu","-e","-x","-l","--noprofile","--norc"]) {
+                        if !flag.starts_with("--") && flag.contains("c") {
+                            if j >= a.len() { fail Invalid {} }
+                            script = a[j].clone()
+                            break
+                        }
+                    } else { fail Invalid {} }
+                }
+            }
+            if script.trim().is_empty() { fail Invalid {} }
+            c.wrappers.push(name.clone())
+            c.wrapper_args = a.slice(0,p)
+            c.argv = a.slice(p,a.len())
+            out.push(c.clone())
+            let at: u64 = 0
+            let first = out.len()
+            sequence(script, mut at, 0, c.depth + 1, c.directory, mut out)?
+            // eval shares the caller's directory. Reject a change that could
+            // escape the nested parse and affect later path checks.
+            if name == "eval" {
+                for j in first..out.len() {
+                    if !out[j].argv.is_empty() && base_name(out[j].argv[0]) == "cd" { fail Invalid {} }
+                }
+            }
+            return
+        }
+        if !one(name, ["sudo","env","timeout","nohup","nice","command","exec","xargs","builtin"]) { break }
+        c.wrappers.push(name.clone())
+        p += 1
+        while p < a.len() {
+            let flag = a[p]
+            if assignment(flag) && one(name, ["env","sudo"]) { c.assignments.push(flag.clone()); p += 1; continue }
+            if !flag.starts_with("-") { break }
+            p += 1
+            if flag == "--" { break }
+            let takes = (name == "timeout" && one(flag, ["-s","-k","--signal","--kill-after"])) ||
+                (name == "nice" && one(flag, ["-n","--adjustment"])) ||
+                (name == "sudo" && one(flag, ["-u","-g","--user","--group","-p","-T","-h"])) ||
+                (name == "env" && one(flag, ["-u","--unset"])) ||
+                (name == "xargs" && one(flag, ["-n","-P","-s","-L","-d","--max-args","--max-procs"]))
+            if takes { p += 1; continue }
+            let standalone = (name == "sudo" && one(flag, ["-n","-H","--non-interactive","--set-home"])) ||
+                (name == "command" && one(flag, ["-p","-v","-V"])) ||
+                (name == "timeout" && one(flag, ["--foreground","--preserve-status","-v","--verbose"])) ||
+                (name == "env" && one(flag, ["-i","--ignore-environment"])) ||
+                (name == "nice" && flag.len() > 1 && digit(flag.byte(1)) < 10) ||
+                (name == "xargs" && (one(flag, ["-r","-0","-t","--no-run-if-empty"]) || flag.starts_with("-n") || flag.starts_with("-P")))
+            if !standalone { fail Invalid {} }
+        }
+        if name == "timeout" {
+            if p >= a.len() || !duration(a[p]) { fail Invalid {} }
+            p += 1
+        }
+        if name == "xargs" { c.dynamic = true }
+    }
+    if p >= a.len() && p != 0 { fail Invalid {} }
+    c.wrapper_args = a.slice(0,p)
+    c.argv = a.slice(p,a.len())
+    out.push(c.clone())
+}
+
+fn spaces(s: str, mut i: u64) {
+    while peek(s,i) == ' ' || peek(s,i) == '\t' { i += 1 }
+}
+
+// Only unquoted, adjacent digits are a descriptor prefix. Keep duplication
+// in the operator so neither descriptor is mistaken for a path or argument.
+fn redirect_at(s: str, i: u64) -> u64 {
+    let j = i
+    while digit(peek(s,j)) < 10 { j += 1 }
+    if peek(s,j) == '<' || peek(s,j) == '>' { return j }
+    i
+}
+
+fn descriptor(s: str, mut i: u64, stop: u8) fails { Invalid } {
+    spaces(s, mut i)
+    let start = i
+    if peek(s,i) == '-' { i += 1 }
+    else { while digit(peek(s,i)) < 10 { i += 1 } }
+    if start == i || (i < s.len() && peek(s,i) != stop && !separator(s.byte(i))) { fail Invalid {} }
+}
+
+fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: Vec<Command>) fails { Invalid } {
+    if depth > 16 { fail Invalid {} }
+    let first = out.len()
+    let directory = inherited.clone()
+    let changed = false
+    let piped = false
+    let conditional = false
+    let pending = false
+    loop {
+        spaces(s, mut i)
+        while peek(s,i) == 10 { i += 1; spaces(s, mut i) }
+        if peek(s,i) == stop {
+            if pending || out.len() == first { fail Invalid {} }
+            if stop != 0 { i += 1 }
+            return
+        }
+        if i >= s.len() || out.len() >= 512 { fail Invalid {} }
+        let c = Command { depth, directory: directory.clone() }
+        let group = peek(s,i) == '('
+        if group {
+            i += 1
+            sequence(s, mut i, 41, depth + 1, directory, mut out)?
+            spaces(s, mut i)
+        }
+        let delim = ""
+        let body = ""
+        while !group && i < s.len() && peek(s,i) != stop {
+            let b = s.byte(i)
+            if b == 10 || b == ';' || b == '|' || b == '&' { break }
+            if c.redirect_ops.len() >= 4096 { fail Invalid {} }
+            let start = redirect_at(s,i)
+            let sign = peek(s,start)
+            if sign == '<' || sign == '>' {
+                let prefix = i
+                i = start + 1
+                if peek(s,i) == '&' {
+                    i += 1
+                    descriptor(s, mut i, stop)?
+                    c.redirect_ops.push(s[prefix..i].clone())
+                    spaces(s, mut i)
+                    continue
+                }
+                if peek(s,i) == sign { i += 1 }
+                if sign == '<' && peek(s,i) == sign { i += 1 }
+                let op = s[start..i].clone()
+                c.redirect_ops.push(s[prefix..i].clone())
+                spaces(s, mut i)
+                let target = word(s, mut i, mut c, mut out, stop)?
+                if op == "<<" {
+                    if delim != "" || target == "" || target.starts_with("-") || target.contains("\n") { fail Invalid {} }
+                    delim = target.clone()
+                } else {
+                    c.redirects.push(target.clone())
+                    if op == "<<<" { body = target.clone() }
+                }
+            } else {
+                let w = word(s, mut i, mut c, mut out, stop)?
+                if c.argv.is_empty() && assignment(w) { c.assignments.push(move w) } else { c.argv.push(move w) }
+            }
+            if c.argv.len() + c.assignments.len() + c.redirects.len() > 4096 { fail Invalid {} }
+            spaces(s, mut i)
+        }
+        if !group && c.argv.is_empty() && c.redirects.is_empty() && delim == "" { fail Invalid {} }
+        let op = peek(s,i)
+        pending = false
+        if op != stop {
+            if op != 10 && op != ';' && op != '|' && op != '&' { fail Invalid {} }
+            let start = i
+            i += 1
+            pending = op == '|' || op == '&'
+            if pending && op == peek(s,i) { i += 1 } else if op == '&' { fail Invalid {} }
+            c.operator = s[start..i].clone()
+        }
+        if delim != "" {
+            if op != 10 { fail Invalid {} }
+            let start = i
+            loop {
+                if i >= s.len() { fail Invalid {} }
+                let end = std.text.find_byte_in(s,i,s.len(),10)
+                if s[i..end] == delim {
+                    body = s[start..i].clone()
+                    i = end
+                    break
+                }
+                i = end
+                if i < s.len() { i += 1 }
+            }
+            c.redirects.push(body.clone())
+            if body.contains("$$") || body.contains("\x60") || body.contains("\\") { c.dynamic = true }
+        }
+        // Track literal changes inside this shell only. A conditional failure
+        // or a pipeline can leave the next working directory ambiguous.
+        if !group {
+            wrapped(mut c, mut out, body)?
+            if !c.argv.is_empty() && base_name(c.argv[0]) == "cd" {
+                if conditional || piped || c.operator == "|" || c.argv[0] != "cd" || c.argv.len() != 2 || c.argv[1] == "" || c.argv[1].starts_with("-") || !c.wrappers.is_empty() { fail Invalid {} }
+                directory = std.path.join(directory,c.argv[1])
+                changed = true
+            }
+        }
+        if c.operator == "||" { conditional = true }
+        if !pending { conditional = false }
+        piped = c.operator == "|"
+        if changed && op != stop && c.operator != "&&" && !piped && i < s.len() { fail Invalid {} }
+    }
+}
+
+pub fn parse_shell(s: str) -> Vec<Command> fails { Invalid } {
+    if s.len() > 65536 || std.text.find_byte_in(s,0,s.len(),0) != s.len() { fail Invalid {} }
+    let out = Vec.new<Command>()
+    let i: u64 = 0
+    sequence(s, mut i, 0, 0, "", mut out)?
+    out
+}

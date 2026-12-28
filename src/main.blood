@@ -1,0 +1,199 @@
+namespace bguard
+
+struct Options {
+    mode: str, provider: str = "auto", policy: str = "", cmd: str = "", file: str = "",
+    audit: str = "", log: str = "", json: bool = false, stream: bool = false,
+}
+
+fn options(a: Vec<str>) -> Options fails { Invalid } {
+    if a.is_empty() { fail Invalid {} }
+    let o = Options { mode: a[0].clone() }
+    let i: u64 = 1
+    if o.mode == "torture-check" && a.len() == 2 && a[1] == "--all" { return o }
+    if !one(o.mode, ["check","explain","replay","test-policy"]) { fail Invalid {} }
+    if o.mode == "test-policy" {
+        if i >= a.len() || a[i] == "" || a[i].starts_with("-") { fail Invalid {} }
+        o.policy = a[i].clone()
+        i += 1
+    }
+    let seen = Set.new<str>()
+    while i < a.len() {
+        let k = a[i]
+        if !seen.insert(k.clone()) { fail Invalid {} }
+        i += 1
+        if k == "--json" { o.json = true; continue }
+        if k == "--stream" && o.mode == "check" { o.stream = true; continue }
+        if i >= a.len() || a[i].trim() == "" { fail Invalid {} }
+        let v = a[i]
+        i += 1
+        if k == "--provider" && one(o.mode, ["check","replay"]) && valid_provider(v) { o.provider = v.clone() }
+        else if k == "--policy" && o.mode != "test-policy" { o.policy = v.clone() }
+        else if k == "--cmd" && o.mode == "explain" { o.cmd = v.clone() }
+        else if k == "--file" && o.mode == "explain" { o.file = v.clone() }
+        else if k == "--audit" && o.mode == "check" { o.audit = v.clone() }
+        else if k == "--log" && o.mode == "replay" { o.log = v.clone() }
+        else { fail Invalid {} }
+    }
+    if o.mode == "replay" && (o.log == "" || o.policy == "") { fail Invalid {} }
+    if o.mode == "explain" && o.cmd == "" && o.file == "" { fail Invalid {} }
+    o
+}
+
+@derive(std.Json)
+struct Receipt { action: str, rule: str, reason: str }
+
+fn receipt(v: Verdict) -> str {
+    std.json.encode(Receipt { action: v.action.clone(), rule: v.rule.clone(), reason: v.reason.clone() })
+}
+
+fn append_record(fd: std.os.Fd, record: str) needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.nlink != 1 { fail Invalid {} }
+    std.sys.Fs.lock(fd,.ExclusiveNonBlocking)?
+    let offset = std.sys.Fs.size(fd)?
+    if std.sys.Fs.write_at(fd,offset,record)? != record.len() { fail Invalid {} }
+}
+
+fn audit(path: str, v: Verdict) -> bool needs { std.sys.Fs } {
+    if path.len() > 4096 || path.contains("..") || !path.ends_with(".jsonl") { return false }
+    if !(bsafe.fence.check_path(fence(),path) is .Allow) { return false }
+    let parent = std.path.parent(path) ?? "."
+    let current = std.sys.Fs.resolve(".") ?? { return false }
+    let intended = if path.starts_with("/") { parent.clone() } else { std.path.join(current,parent) }
+    let folder = std.sys.Fs.resolve(intended) ?? { return false }
+    if folder != std.path.normalize(intended) || !(bsafe.fence.check_path(fence(),folder) is .Allow) { return false }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.ReadWriteCreateNoFollow,384) ?? { return false }
+    let record = receipt(v)
+    let result: Option<()> = try append_record(fd,"$record\n")
+    let closed = try std.sys.Fs.close(move fd)
+    result.is_some() && closed.is_ok()
+}
+
+fn response(v: Verdict, provider: str) -> str {
+    // An internal allow leaves the host's approval flow intact, even for custom rules.
+    if v.action == "allow" && one(provider, ["claude","cursor"]) { return "{}" }
+    let decision = if v.action == "allow" { "allow" } else { "deny" }
+    let message = std.json.encode("${v.rule} - ${v.reason}")
+    if one(provider, ["claude","codex","droid"]) {
+        return "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$decision\",\"permissionDecisionReason\":$message}}"
+    }
+    if provider == "cursor" { return "{\"permission\":\"deny\",\"user_message\":$message,\"agent_message\":$message}" }
+    if v.action == "defer" { return "{\"action\":\"deny\",\"deferred\":true,\"reason\":$message}" }
+    receipt(v)
+}
+
+fn emit(v: Verdict, provider: str) -> u8 needs { std.sys.Stdio } {
+    let line = response(v,provider)
+    let sent = try std.sys.Stdio.write_out("$line\n")
+    if !sent.is_ok() || v.action != "allow" {
+        std.sys.Stdio.eprintln("bguard blocked operation (${v.rule})")
+        return 2
+    }
+    0
+}
+
+fn hook(o: Options, p: Policy, bytes: std.bytes.Bytes) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let provider = o.provider.clone()
+    let v = try {
+        let raw = bytes.to_str() ?? { fail Invalid {} }
+        let e = normalize(raw,o.provider)?
+        provider = e.provider.clone()
+        evaluate(e,p)
+    } catch { Invalid {} => deny("event","invalid or oversized input") }
+    if o.audit != "" && !audit(o.audit,v) { return emit(deny("audit","unsafe or unwritable audit log"),provider) }
+    emit(v,provider)
+}
+
+// Each LF completes one request. Overflow poisons that whole record and
+// consumes no extra storage. EOF without LF cannot commit a partial request.
+fn stream(o: Options, p: Policy) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let record = std.bytes.Bytes.new()
+    let received = false
+    let blocked = false
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in_max(mut chunk,8192)? == 0 { break }
+        for b in chunk.view_of() {
+            if b == 10 {
+                received = true
+                if hook(o,p,record) != 0 { blocked = true }
+                record.clear()
+            } else if record.len() <= 1048576 {
+                record.push_byte(b)
+            }
+        }
+    }
+    if !received || record.len() != 0 { return emit(deny("event","missing or truncated record"),o.provider) }
+    if blocked { 2 } else { 0 }
+}
+
+@derive(std.Json,Copy)
+struct Counts {
+    total: u64 = 0, allow: u64 = 0, deny: u64 = 0, defer_count: u64 = 0,
+    regressions: u64 = 0, invalid: u64 = 0, elapsed_ns: u64 = 0,
+}
+
+fn tally(mut n: Counts, v: Verdict, expected: str) {
+    n.total += 1
+    if v.action == "allow" { n.allow += 1 }
+    else if v.action == "deny" { n.deny += 1 }
+    else { n.defer_count += 1 }
+    if expected != "" && v.action != expected { n.regressions += 1 }
+}
+
+fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let n = Counts {}
+    let start = std.perf.now_ns()
+    if o.mode == "test-policy" {
+        for e in p.cases { tally(mut n,evaluate(e,p),e.expected) }
+    } else {
+        let log = std.sys.Fs.read_text(o.log)?
+        for line in log.lines() {
+            if line.trim().is_empty() { continue }
+            let e = normalize(line,o.provider) ?? {
+                n.invalid += 1
+                tally(mut n,deny("event","invalid event"),"")
+                continue
+            }
+            tally(mut n,evaluate(e,p),e.expected)
+        }
+    }
+    n.elapsed_ns = std.perf.now_ns() - start
+    let report = if o.json { std.json.encode(n).replace("\"defer_count\"","\"defer\"") }
+        else { "total=${n.total} allow=${n.allow} deny=${n.deny} defer=${n.defer_count} invalid=${n.invalid} regressions=${n.regressions} elapsed_ns=${n.elapsed_ns}" }
+    std.sys.Stdio.write_out("$report\n")?
+    if n.invalid > 0 || n.total == 0 { return 2 }
+    if n.regressions > 0 { 1 } else { 0 }
+}
+
+fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    if o.mode == "torture-check" { return torture()? }
+    let p = load_policy(o.policy) ?? { return emit(deny("policy","missing or invalid policy"),o.provider) }
+    if o.mode == "check" {
+        if o.stream { return stream(o,p)? }
+        let input = std.sys.Stdio.read_all_bytes(1048576) ?? { return emit(deny("event","oversized or unreadable input"),o.provider) }
+        return hook(o,p,input)
+    }
+    if o.mode == "explain" {
+        let tool = if o.cmd == "" { "file" } else { "shell" }
+        let v = evaluate(ToolEvent { command: o.cmd.clone(), file_path: o.file.clone(), tool_name: tool.clone() },p)
+        let line = if o.json { std.json.encode(v) }
+            else { "${v.action} [${v.rule}] ${v.reason}\ncommands ${std.json.encode(v.commands)}" }
+        std.sys.Stdio.write_out("$line\n")?
+        return if v.action == "allow" { 0 } else { 2 }
+    }
+    batch(o,p)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() == 1 && a[0] == "--help" {
+            std.sys.Stdio.eprintln("bguard check [--provider NAME] [--policy FILE] [--audit LOG.jsonl] [--stream] [--json]\nbguard explain [--cmd CMD] [--file PATH] [--policy FILE] [--json]\nbguard replay --policy FILE --log LOG [--provider NAME] [--json]\nbguard test-policy FILE [--json]\nbguard torture-check --all\nProviders: auto claude codex antigravity muse droid cursor mcp")
+            return 0
+        }
+        let o = options(a) ?? { return emit(deny("usage","invalid arguments"),"auto") }
+        run(o) ?? { emit(deny("io","operation failed"),o.provider) }
+    }
+}

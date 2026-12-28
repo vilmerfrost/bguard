@@ -1,0 +1,160 @@
+namespace bguard
+
+@derive(Copy)
+pub struct Invalid {}
+pub struct ToolEvent {
+    provider: str = "auto",
+    tool_name: str = "shell",
+    command: str = "",
+    file_path: str = "",
+    cwd: str = ".",
+    args_json: str = "{}",
+    expected: str = "",
+}
+
+fn one(s: str, choices: [str]) -> bool {
+    for choice in choices { if s == choice { return true } }
+    false
+}
+
+fn valid_provider(s: str) -> bool {
+    one(s, ["auto", "claude", "codex", "antigravity", "muse", "droid", "cursor", "mcp"])
+}
+
+// skip_value validates the grammar. Walk every container too, including ignored
+// metadata, comparing keys after JSON escape and surrogate decoding.
+fn scan_json(s: str, mut i: u64, depth: u64, mut fields: Map<str,str>) fails { Invalid, std.json.Bad } {
+    if depth > 48 || i >= s.len() { fail Invalid {} }
+    let object = s.byte(i) == '{'
+    if !object && s.byte(i) != '[' { std.json.skip_value(s, mut i)?; return }
+    let keys = Set.new<str>()
+    i = std.json.skip_ws(s, i + 1)
+    while i < s.len() && s.byte(i) != '}' && s.byte(i) != ']' {
+        let key = ""
+        if object {
+            key = std.json.get_str(s, mut i)?
+            if keys.len() >= 4096 || !keys.insert(key.clone()) { fail Invalid {} }
+            i = std.json.skip_ws(s, std.json.skip_ws(s, i) + 1)
+        }
+        let start = i
+        scan_json(s, mut i, depth + 1, mut fields)?
+        if object && depth == 0 { fields.insert(move key, s[start..i].clone()) }
+        i = std.json.skip_ws(s, i)
+        if i < s.len() && s.byte(i) == ',' { i = std.json.skip_ws(s, i + 1) }
+    }
+    i += 1
+}
+
+fn object_fields(s: str) -> Map<str,str> fails { Invalid, std.json.Bad } {
+    let i = std.json.skip_ws(s, 0)
+    if i == s.len() || s.byte(i) != '{' { fail Invalid {} }
+    let end = i
+    std.json.skip_value(s, mut end)?
+    if std.json.skip_ws(s, end) != s.len() { fail Invalid {} }
+    let fields = Map.new<str,str>()
+    scan_json(s, mut i, 0, mut fields)?
+    if i != end { fail Invalid {} }
+    fields
+}
+
+fn pick(m: Map<str,str>, keys: [str]) -> str fails { Invalid } {
+    let raw = ""
+    for k in keys {
+        if m.lookup(k) is .Some(value) {
+            if raw != "" { fail Invalid {} }
+            raw = value.clone()
+        }
+    }
+    raw
+}
+
+fn string_value(raw: str) -> str fails { std.json.Bad, Invalid } {
+    if raw == "" { return "" }
+    let v = std.json.decode<str>(raw)?
+    if v.trim() == "" || std.text.find_byte_in(v, 0, v.len(), 0) < v.len() { fail Invalid {} }
+    v
+}
+
+fn command_value(raw: str) -> str fails { std.json.Bad, Invalid } {
+    if !raw.starts_with("[") { return string_value(raw)? }
+    let args = std.json.decode<Vec<str>>(raw)?
+    if args.is_empty() || args[0].is_empty() || args.len() > 4096 { fail Invalid {} }
+    let words = Vec.new<str>()
+    for a in args {
+        if std.text.find_byte_in(a, 0, a.len(), 0) < a.len() { fail Invalid {} }
+        let escaped = a.replace("'", "'\\''")
+        words.push("'$escaped'")
+    }
+    std.text.join(words, " ")
+}
+
+fn envelope(raw: str, mut e: ToolEvent, depth: u64) fails { Invalid, std.json.Bad } {
+    if depth > 5 { fail Invalid {} }
+    let m = object_fields(raw)?
+    let name = string_value(pick(m, ["tool_name","toolName","ToolName","tool","name"])?)?
+    if name.starts_with("mcp__") {
+        let parts = name.split("__")
+        if parts.len() != 3 || parts[1] == "" || parts[2] == "" { fail Invalid {} }
+        if e.provider == "auto" { e.provider = "mcp" }
+        name = parts[2].clone()
+    }
+    let cwd = string_value(pick(m, ["cwd","Cwd","WorkingDirectory","working_directory","workdir"])?)?
+    let provider = string_value(pick(m, ["provider"])?)?
+    if provider != "" {
+        if !valid_provider(provider) || (e.provider != "auto" && e.provider != provider) { fail Invalid {} }
+        e.provider = provider.clone()
+    }
+    if cwd != "" {
+        if e.cwd != "." && e.cwd != cwd { fail Invalid {} }
+        e.cwd = cwd.clone()
+    }
+    if depth == 0 {
+        e.expected = string_value(pick(m, ["expected","expected_action","expected_verdict"])?)?
+        if e.expected != "" && !one(e.expected, ["allow","deny","defer"]) { fail Invalid {} }
+        let hook_name = string_value(pick(m, ["hook_event_name","hookEventName"])?)?
+        if hook_name != "" && !one(hook_name, ["PreToolUse","preToolUse","beforeShellExecution","beforeReadFile","beforeMCPExecution"]) { fail Invalid {} }
+        if e.provider == "auto" {
+            if one(hook_name, ["preToolUse","beforeShellExecution","beforeReadFile","beforeMCPExecution"]) { e.provider = "cursor" }
+            else if name == "call_mcp_tool" || m.contains("method") || m.contains("ServerName") { e.provider = "mcp" }
+            else if name == "Execute" { e.provider = "droid" }
+            else if m.contains("turn_id") { e.provider = "codex" }
+            else if one(name, ["exec_command","shell_command"]) { e.provider = "codex" }
+            else if one(name, ["Read","Write","Edit","Bash"]) { e.provider = "claude" }
+        }
+        if m.contains("method") {
+            if string_value(pick(m,["method"])?)? != "tools/call" || !m.contains("params") { fail Invalid {} }
+        }
+    }
+    if name != "" {
+        if depth > 0 && !one(e.tool_name, ["shell","call_mcp_tool","tools/call"]) { fail Invalid {} }
+        e.tool_name = name.clone()
+    }
+    let nested = pick(m, ["tool_input","toolInput","input","args","arguments","Arguments","params","parameters","tool_args"])?
+    let cmd = pick(m, ["command","cmd","argv","CommandLine","commandLine","script"])?
+    let file = pick(m, ["file_path","filePath","path","Path","TargetFile","AbsolutePath","FilePath"])?
+    if nested != "" {
+        if cmd != "" || file != "" { fail Invalid {} }
+        let body = if nested.starts_with("\"") { string_value(nested)? } else { nested.clone() }
+        envelope(body, mut e, depth + 1)?
+        return
+    }
+    if (cmd == "") == (file == "") || (m.contains("argv") && !cmd.starts_with("[")) { fail Invalid {} }
+    e.args_json = raw.clone()
+    e.command = command_value(cmd)?
+    e.file_path = string_value(file)?
+    if name == "" && e.tool_name == "shell" && file != "" { e.tool_name = "file" }
+    if cmd != "" && !one(e.tool_name, ["shell","Bash","bash","Shell","exec","exec_command","run_command","shell_command","Execute","RunCommand","run_terminal_cmd","terminal","execute_command","ShellCommand","run_shell_command","shell_exec"]) { fail Invalid {} }
+    if file != "" && !one(e.tool_name, ["file","Read","Write","Edit","MultiEdit","read","write","edit","read_file","write_file","edit_file","view_file","replace_file_content","write_to_file","ReadFile","WriteFile","EditFile","Create","ApplyPatch"]) { fail Invalid {} }
+    if e.provider == "auto" {
+        e.provider = if m.contains("CommandLine") || m.contains("Path") { "antigravity" }
+            else if m.contains("argv") || m.contains("cmd") { "codex" }
+            else if e.tool_name == "Bash" { "claude" } else { "auto" }
+    }
+}
+
+pub fn normalize(s: str, provider: str) -> ToolEvent fails { Invalid } {
+    if s.len() > 1048576 || !valid_provider(provider) { fail Invalid {} }
+    let e = ToolEvent { provider: provider.clone() }
+    try { envelope(s, mut e, 0)? } catch { _ => fail Invalid {} }
+    e
+}
