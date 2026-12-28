@@ -60,13 +60,10 @@ fn malformed() -> bool {
     true
 }
 
-fn unknown() -> bool needs { std.sys.Fs, std.sys.Env } {
-    for s in [r#"cat $SECRET_FILE"#,r#"$COMMAND"#,"ls &&","cat <","echo (","ls ||| cat","cat *","bash -c","eval","cat <<EOF\nbad"] {
-        if action(s) != "deny" { return false }
-    }
-    let nested = "ls"
-    for _ in 0..20 { nested = "($nested)" }
-    action(nested) == "deny"
+fn integrity() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let huge = std.text.repeat("x",65537)
+    decisions([r#"cat $SECRET_FILE"#,r#"$COMMAND"#,"cat *","bash -c","eval"],
+        [huge.clone(),"cat 'unterminated","cat \"unfinished","cat <<EOF\nbad","echo \x00"])
 }
 
 fn file_cases(root: str) -> (bool,bool,bool) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
@@ -177,19 +174,19 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
-        "unknown syntax","secret links","audit link","mutations","harmless commands","provider parity",
-        "hook passthrough","positional gh verbs","60 everyday commands","trusted extensions","external program options",
+        "input integrity","secret links","audit link","mutations","harmless commands","provider parity",
+        "hook passthrough","positional gh verbs","60 everyday commands","policy precedence","external program options",
         "policy directory","tool and path selectors","marker files","environment predicates","denial codes","Claude hook exit and JSON",
         "dispatch allow","dispatch block","dispatch forwarding","dispatch errors","dispatch diagnostics",
         "13 reported commands","home paths and links","qualified executables","script files","safe variables",
-        "literal loops","output substitutions","read-only gh api",
+        "literal loops","output substitutions","gh api methods",
         "scoped key arguments","secret isolation","secret symlinks and hardlinks","invalid exemptions",
-        "layered policy validation","repeatable policy CLI"]
-    let results = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,unknown(),fs.1,fs.2,mutations(),harmless(),parity(),
+        "layered policy validation","repeatable policy CLI","Zero-Friction Everyday Dev Suite","Group A denial codes"]
+    let results = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,integrity(),fs.1,fs.2,mutations(),harmless(),parity(),
         passthrough(),forge_verbs(),routine_commands()?,trusted_extensions(),program_options(),
         modules,paths,markers,env_conditions() ?? false,code_cases() ?? false,direct_cases() ?? false,
         clean,blocked_calls,forwarded,errors,diagnostics,reported,homes,programs,script_cases(),variables,
-        loop_cases(),output_cases(),api_cases(),keys,rejected,linked,invalid_exemptions(),layers,cli]
+        loop_cases(),output_cases(),api_cases(),keys,rejected,linked,invalid_exemptions(),layers,cli,frictionless(),hard_cases()]
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

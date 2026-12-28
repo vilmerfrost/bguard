@@ -1,0 +1,254 @@
+namespace bguard
+
+struct HereDoc {
+    delimiter: str, strip: bool, quoted: bool, shell: bool,
+}
+
+// A newline starts the queued bodies even after a pipeline. Quoted data is
+// opaque, but here documents supplied to shell interpreters are programs.
+fn heredocs(s: str, mut i: u64, docs: Vec<HereDoc>, depth: u64, dir: str,
+    mut out: Vec<Command>, mut vars: ShellVars) fails { Invalid } {
+    for doc in docs {
+        let start = i
+        loop {
+            if i >= s.len() { fail Invalid {} }
+            let end = std.text.find_byte_in(s,i,s.len(),10)
+            let at = i
+            if doc.strip { while peek(s,at) == 9 { at += 1 } }
+            if s[at..end] == doc.delimiter {
+                let body = s[start..i].clone()
+                let pos: u64 = 0
+                if doc.shell {
+                    nested(body,mut pos,0,depth + 1,dir,mut out,mut vars)?
+                } else if !doc.quoted {
+                    while pos < body.len() {
+                        let b = body.byte(pos)
+                        pos += 1
+                        if b == '\\' && pos < body.len() { pos += 1; continue }
+                        if b == 96 { nested(body,mut pos,96,depth + 1,dir,mut out,mut vars)? }
+                        if b == 36 && peek(body,pos) == '(' {
+                            pos += 1
+                            nested(body,mut pos,41,depth + 1,dir,mut out,mut vars)?
+                        }
+                    }
+                }
+                i = end
+                if i < s.len() { i += 1 }
+                break
+            }
+            i = end
+            if i < s.len() { i += 1 }
+        }
+    }
+}
+
+fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
+    mut out: Vec<Command>, mut vars: ShellVars, mut docs: Vec<HereDoc>, mut body: str) fails { Invalid } {
+    let prefix = i
+    let sign = s.byte(start)
+    i = start + 1
+    if peek(s,i) == '&' {
+        i += 1
+        let j = i
+        if peek(s,i) == '-' { i += 1 }
+        else { while digit(peek(s,i)) < 10 { i += 1 } }
+        if i > j && (i == s.len() || peek(s,i) == stop || separator(peek(s,i))) {
+            c.redirect_ops.push(s[prefix..i].clone())
+            return
+        }
+        i = j
+    } else if peek(s,i) == sign {
+        i += 1
+        if sign == '<' && (peek(s,i) == sign || peek(s,i) == '-') { i += 1 }
+    } else if (sign == '>' && peek(s,i) == '|') || (sign == '<' && peek(s,i) == '>') { i += 1 }
+    let op = s[start..i].clone()
+    c.redirect_ops.push(s[prefix..i].clone())
+    spaces(s,mut i)
+    let begin = i
+    let doc = op == "<<" || op == "<<-"
+    let target = word(s,mut i,mut c,mut out,stop,mut vars,doc)?
+    if doc {
+        let raw = s[begin..i].clone()
+        docs.push(HereDoc { delimiter: target.clone(), strip: op == "<<-", quoted: raw != target, shell: false })
+    } else {
+        c.redirects.push(target.clone())
+        if op == "<<<" { body = target.clone() }
+    }
+}
+
+// Reparse the loop body with each binding. Never splice a value into source.
+fn loop_body(s: str, mut i: u64, depth: u64, dir: str,
+    mut out: Vec<Command>, mut vars: ShellVars) -> str fails { Invalid } {
+    i += 3
+    spaces(s,mut i)
+    let start = i
+    while ident_byte(peek(s,i),i == start) { i += 1 }
+    if i == start { return dir.clone() }
+    let key = s[start..i].clone()
+    spaces(s,mut i)
+    let values = Command { depth, directory: dir.clone() }
+    if keyword(s,i,"in") {
+        i += 2
+        loop {
+            spaces(s,mut i)
+            if i == s.len() || peek(s,i) == ';' || peek(s,i) == 10 { break }
+            if peek(s,i) == '#' { i = std.text.find_byte_in(s,i,s.len(),10); break }
+            let begin = i
+            let v = word(s,mut i,mut values,mut out,0,mut vars,false)?
+            arguments(v,s[begin..i],mut values.argv,mut vars)?
+        }
+    }
+    loop {
+        spaces(s,mut i)
+        if peek(s,i) == '#' { i = std.text.find_byte_in(s,i,s.len(),10) }
+        if peek(s,i) != 10 && peek(s,i) != ';' { break }
+        i += 1
+    }
+    if !keyword(s,i,"do") { fail Invalid {} }
+    let body = i + 2
+    let directory = dir.clone()
+    if values.argv.is_empty() { values.argv.push("<item>") }
+    for value in values.argv {
+        vars.locals.insert(key.clone(),value.clone())
+        let first = out.len()
+        i = body
+        directory = sequence(s,mut i,1,depth + 1,directory,mut out,mut vars)?
+        if first == out.len() { out.push(Command { directory: dir.clone() }) }
+        out[first].assignments.push("$key=$value")
+    }
+    directory
+}
+
+// Expand simple comma alternatives without walking the filesystem. Charge
+// the same byte budget as parameter and loop expansion before allocating.
+fn arguments(w: str, raw: str, mut argv: Vec<str>, mut vars: ShellVars) fails { Invalid } {
+    if w == raw && w.contains(",") && !w.contains("$$") {
+        if (try w.find("{")) is .Ok(left) {
+            if (try w.find_from("}",left + 1)) is .Ok(right) {
+                let choices = w[left + 1..right].clone()
+                if choices.contains(",") && !choices.contains("{") {
+                    let prefix = w[0..left].clone()
+                    let suffix = w[right + 1..].clone()
+                    for choice in choices.split(",") {
+                        let size = prefix.len() + choice.len() + suffix.len()
+                        if size > vars.remaining { fail Invalid {} }
+                        vars.remaining -= size
+                        argv.push("$prefix$choice$suffix")
+                    }
+                    return
+                }
+            }
+        }
+    }
+    argv.push(w.clone())
+}
+
+fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: Vec<Command>, mut vars: ShellVars) -> str fails { Invalid } {
+    if depth > 64 { fail Invalid {} }
+    let directory = inherited.clone()
+    let docs = Vec.new<HereDoc>()
+    let cases: u64 = 0
+    let arithmetic = stop == 41 && i >= 2 && s.byte(i - 2) == '(' && s.byte(i - 1) == '('
+    let piped = false
+    let pipe_docs: u64 = 0
+    loop {
+        spaces(s,mut i)
+        if i >= s.len() {
+            if stop != 0 || !docs.is_empty() { fail Invalid {} }
+            return directory
+        }
+        if out.len() > 32768 { fail Invalid {} }
+        let b = s.byte(i)
+        if stop == 1 && keyword(s,i,"done") { i += 4; return directory }
+        if b == stop && !(b == ')' && cases > 0) { i += 1; return directory }
+        if b == '#' { i = std.text.find_byte_in(s,i,s.len(),10); continue }
+        if b == 10 {
+            i += 1
+            if !docs.is_empty() {
+                heredocs(s,mut i,docs,depth,directory,mut out,mut vars)?
+                docs.clear()
+                pipe_docs = 0
+            }
+            continue
+        }
+        if b == ';' || b == '|' || b == ')' || (b == '&' && peek(s,i + 1) != '>') { i += 1; continue }
+        if b == '(' {
+            i += 1
+            nested(s,mut i,41,depth + 1,directory,mut out,mut vars)?
+            continue
+        }
+        if keyword(s,i,"for") {
+            directory = loop_body(s,mut i,depth,directory,mut out,mut vars)?
+            continue
+        }
+        if keyword(s,i,"do") {
+            i += 2
+            directory = sequence(s,mut i,1,depth + 1,directory,mut out,mut vars)?
+            continue
+        }
+        if keyword(s,i,"case") { cases += 1 }
+        if keyword(s,i,"esac") && cases > 0 { cases -= 1 }
+        let control = for key in ["if","then","elif","else","fi","while","until","!","{","}","done","esac"] {
+            if keyword(s,i,key) { i += key.len(); break true }
+        } else { false }
+        if control { continue }
+        let c = Command { depth, directory: directory.clone() }
+        let body = ""
+        let first_doc = docs.len()
+        while i < s.len() && peek(s,i) != stop {
+            let ch = s.byte(i)
+            if ch == 10 || ch == ';' || ch == '|' || ch == '(' || ch == ')' || ch == '#' ||
+                (ch == '&' && peek(s,i + 1) != '>') { break }
+            let start = if ch == '&' { i + 1 } else { redirect_at(s,i) }
+            let sign = peek(s,start)
+            if arithmetic && (sign == '<' || sign == '>') && peek(s,start + 1) == sign {
+                i = start + 2
+            } else if (sign == '<' || sign == '>') && !process_sub(s,start) {
+                redirect(s,mut i,start,stop,mut c,mut out,mut vars,mut docs,mut body)?
+            } else {
+                let begin = i
+                let w = word(s,mut i,mut c,mut out,stop,mut vars,false)?
+                if c.argv.is_empty() && assignment(w) { c.assignments.push(move w) }
+                else { arguments(w,s[begin..i],mut c.argv,mut vars)? }
+            }
+            spaces(s,mut i)
+        }
+        let op = peek(s,i)
+        if op == ';' || op == '|' || op == '&' {
+            let start = i
+            i += 1
+            if op == peek(s,i) || (op == '|' && peek(s,i) == '&') { i += 1 }
+            c.operator = s[start..i].clone()
+        } else if op == 10 { c.operator = "\n" }
+        if c.argv.is_empty() {
+            for w in c.assignments {
+                let eq = w.find("=") ?? { fail Invalid {} }
+                vars.locals.insert(w[0..eq].clone(),w[eq + 1..].clone())
+            }
+        }
+        // Bound stored directory strings when a loop repeatedly changes cwd.
+        if directory.len() > vars.remaining { fail Invalid {} }
+        vars.remaining -= directory.len()
+        directory = wrapped(mut c,mut out,body,mut vars)?
+        if !c.argv.is_empty() && shell_name(base_name(c.argv[0])) {
+            // The input of "cat <<EOF | sh" belongs to the same pipeline.
+            let begin = if piped { pipe_docs } else { first_doc }
+            for j in begin..docs.len() { docs[j].shell = true }
+        }
+        if !piped { pipe_docs = first_doc }
+        piped = c.operator == "|" || c.operator == "|&"
+    }
+}
+
+fn parse_with_vars(s: str, mut vars: ShellVars) -> Vec<Command> fails { Invalid } {
+    if s.len() > 65536 || std.text.find_byte_in(s,0,s.len(),0) != s.len() { fail Invalid {} }
+    let out = Vec.new<Command>()
+    let i: u64 = 0
+    let _ = sequence(s,mut i,0,0,"",mut out,mut vars)?
+    out
+}
+
+pub fn parse_shell(s: str) -> Vec<Command> fails { Invalid } {
+    let vars = ShellVars {}
+    parse_with_vars(s,mut vars)?
+}

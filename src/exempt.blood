@@ -63,8 +63,7 @@ fn secret_matches(patterns: Vec<str>, root: str, path: str) -> bool needs { std.
     false
 }
 
-// A missing suffix is allowed like inspect_path. Every existing link must
-// have a real target. Check the entire destination, including missing tails.
+// A missing suffix is allowed. A key exemption never authorizes a link.
 fn secret_path(patterns: Vec<str>, root: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if value == "" || value.starts_with("-") || value.starts_with("@") ||
         value.contains("=") || value.contains("..") ||
@@ -80,13 +79,7 @@ fn secret_path(patterns: Vec<str>, root: str, value: str) -> bool needs { std.sy
         let st = try { std.sys.Fs.stat(prefix)? } catch {
             std.sys.IoError { kind, .. } => return kind is .NotFound
         }
-        if st.kind is .Symlink {
-            let resolved = std.sys.Fs.resolve(prefix) ?? { return false }
-            let target = std.sys.Fs.stat(resolved) ?? { return false }
-            if target.kind is .File && target.nlink > 1 { return false }
-            let real = std.sys.Fs.resolve(path) ?? { return false }
-            if !secret_matches(patterns,root,real) { return false }
-        }
+        if st.kind is .Symlink { return false }
         if st.kind is .File && st.nlink > 1 { return false }
     }
     true
@@ -108,7 +101,7 @@ fn exempt_argument(p: Policy, e: ToolEvent, c: Command, root: str, word: str) ->
         let program = c.argv[0]
         if program.contains("/") {
             let real = std.sys.Fs.resolve(std.path.join(root,program)) ?? { return false }
-            if restricted_reader(base_name(real)) { return false }
+            if real != std.path.normalize(std.path.join(root,program)) || restricted_reader(base_name(real)) { return false }
         }
         if secret_path(r.allow_secret_globs,root,value) { return true }
     }

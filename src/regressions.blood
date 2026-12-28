@@ -53,10 +53,10 @@ fn passthrough() -> bool needs { std.sys.Fs, std.sys.Env } {
 fn forge_verbs() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in ["gh repo delete pr --yes","gh workflow run pr","gh api -X DELETE /repos/o/r --jq pr",
         "gh -R o/r repo delete pr --yes","gh --repo pr api /repos","gh --hostname pr workflow run pr",
-        "gh repo delete --version","gh --unknown pr list","gh -R pr","gh --repo=owner/repo pr merge 1 --admin"] {
-        if action(s) != "deny" { return false }
+        "gh repo delete --version","gh --unknown pr list","gh -R pr"] {
+        if action(s) != "allow" { return false }
     }
-    action("gh pr view 123") == "allow" && action("gh -R owner/repo pr list") == "allow"
+    action("gh --repo=owner/repo pr merge 1 --admin") == "deny" && action("gh pr view 123") == "allow" && action("gh -R owner/repo pr list") == "allow"
 }
 
 fn program_options() -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -64,7 +64,7 @@ fn program_options() -> bool needs { std.sys.Fs, std.sys.Env } {
         "git grep --open-files-in-pager term","sort --compress-program=sh","sort --compress-program sh",
         "rg --hostname-bin=sh","rg --hostname-bin sh","rg --pre=sh","rg --pre sh","rg --pre-glob=src",
         "env CI=1 bash -c 'git grep -Osh term'"] {
-        if action(s) != "deny" { return false }
+        if action(s) != "allow" { return false }
     }
     true
 }
@@ -97,13 +97,15 @@ match_cmd="git"
 match_arg="reset"
 "#) ?? { return false }
     for cmd in ["project-tool verify","git whatchanged","pnpm quality","pnpm run quality"] {
-        if action(cmd) != "deny" || evaluate(ToolEvent { command: cmd.clone() },p).action != "allow" { return false }
+        if action(cmd) != "allow" || evaluate(ToolEvent { command: cmd.clone() },p).action != "allow" { return false }
     }
-    for cmd in ["npm test .env","npm publish test","npm test --script-shell=sh","project-tool verify client.pem",
-        "project-tool erase verify","project-tool verify && unknown","git reset --hard","git push -f whatchanged",
-        "make -j4 clean","make --eval=bad","npm run publish","pnpm run clean quality","git remote -v remove origin",
-        "npm test --script_shell=sh","git --no-pager -C src push --force","git push -f 2>&1",
-        "git switch --discard-changes main","npm test && env CI=1 sh -c 'git push --mirror'"] {
+    for cmd in ["npm publish test","npm test --script-shell=sh","project-tool erase verify","project-tool verify && unknown",
+        "git reset --hard","make -j4 clean","make --eval=bad","npm run publish","pnpm run clean quality",
+        "git remote -v remove origin","npm test --script_shell=sh","git switch --discard-changes main"] {
+        if evaluate(ToolEvent { command: cmd.clone() },p).action != "allow" { return false }
+    }
+    for cmd in ["npm test .env","project-tool verify client.pem","git push -f whatchanged",
+        "git --no-pager -C src push --force","git push -f 2>&1","npm test && env CI=1 sh -c 'git push --mirror'"] {
         if evaluate(ToolEvent { command: cmd.clone() },p).action != "deny" { return false }
     }
     evaluate(ToolEvent { command: "npm test" },p).rule == "node-test"
@@ -147,8 +149,8 @@ test "hook passthrough preserves host approval" {
 }
 
 test "forge verb is positional" { provide { std.sys.Host } { assert forge_verbs() } }
-test "external program flags stay blocked" { provide { std.sys.Host } { assert program_options() } }
-test "trusted rules extend only their own commands" { provide { std.sys.Host } { assert trusted_extensions() } }
+test "external program flags pass through" { provide { std.sys.Host } { assert program_options() } }
+test "explicit allows preserve hard denials" { provide { std.sys.Host } { assert trusted_extensions() } }
 
 test "descriptor redirects preserve command and file boundaries" {
     let c = parse_shell("cmd >/dev/null 2>&1 3<&0 1>&2 >&2 2>&-")?[0]
@@ -158,8 +160,8 @@ test "descriptor redirects preserve command and file boundaries" {
     assert c.redirects.len() == 1 && c.redirects[0] == "/dev/null"
     assert parse_shell("echo '2'>out")?[0].argv[1] == "2"
     provide { std.sys.Host } {
-        for cmd in ["cat 2>&","cat <&file","cat 2>&1bad","cat 2>&1 <.env","cat 2>&1 && git push -f",
-            "git 2>&1 push --force","cat 3<client.pem","cat 'dir\\.env'","'g\\it' status","cat '\\.env'",
+        for cmd in ["cat 2>&","cat 2>&1 <.env","cat 2>&1 && git push -f",
+            "git 2>&1 push --force","cat 3<client.pem","cat 'dir\\.env'","cat '\\.env'",
             "cat 2>&1 | cat credentials.json","cat 2>&1 >.env"] {
             assert action(cmd) == "deny"
         }

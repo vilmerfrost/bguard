@@ -1,4 +1,4 @@
-# bguard v2.2.2 maintenance
+# bguard v3.0.0 maintenance
 
 Rule #1 is to run `blood guide` before editing Blood code. Read `blood guide std`, `blood guide packages`, `blood guide ffi` and `blood guide list`. Inspect the symbols with `blood show` and `blood map --hotspots`.
 
@@ -10,9 +10,11 @@ Keep the CLI exit contracts separate. `check` exits 2 on a block. `hook --provid
 
 For `dispatch --provider claude`, read up to 1 MiB before loading policy. Run the firewall first. Emit a native deny on a block or error and `{}` on an unmatched allow. Neither may start a child. Only the first matching `[[escalate]]` can start the configured command. Use direct argv, forward the original stdin and both output streams unchanged, and preserve the exit code. Keep `explain --tool` and `test-policy` on the same routing logic without launching a hook.
 
-Keep shell expansion in the parser. Check expanded operands and links before granting access. Restrict explicit programs to project paths, home bin directories and standard bin directories. Keep basename rules active. Check script files and arguments, every literal loop iteration and every inner command. Only echo and printf may consume checked substitutions. Keep xargs blocked. Accept only read-only `gh api` requests. Add paired allow and deny fixtures in `src/shell_cases.blood` when changing these rules.
+Preserve the Zero-Friction Hard-Denylist on all seven providers, hosts and repositories. Allow valid events by default. Keep the bsafe secret fence, forced or deleting Git push checks, GitHub credential and admin-merge checks and catastrophic filesystem checks in front of policy. Explicit denies outrank defers, then allows. A regular gh pr merge passes here. Host approval or dispatch escalation controls user authorization.
 
-Keep `match_exec` anchored to the event directory or HOME. Only a matching, active allow rule for a trusted command can exempt a positional path or `--flag=path`. Check the original path and the real destination against the same rule. Reject hardlinks. Never apply the exemption to the executable, wrapper arguments, assignments, file events or redirects. Keep the paired cases in `src/exempt_cases.blood`.
+Extract nested commands, wrappers, shell heredocs, redirects and literal assignments without running event text. Inspect each loop iteration and the original and resolved paths, including parent paths. Unknown variables remain symbolic. Keep arbitrary programs, everyday Git and GitHub API calls, normal removal and permission changes available. Add paired cases to src/dev_cases.blood or src/shell_cases.blood when changing these rules.
+
+Keep `match_exec` anchored to the event directory or HOME. Only a matching, active allow rule for a trusted command can exempt a positional path or `--flag=path`. Reject symlinks and hardlinks in exempt paths. Never apply the exemption to the executable, wrapper arguments, assignments, file events or redirects. Keep the paired cases in `src/exempt_cases.blood`.
 
 Run the following commands directly from this checkout.
 
@@ -27,4 +29,4 @@ blood build --release -o ./bguard
 bsynth scan --repo . --json
 ```
 
-Require zero lint findings, 60/60 unit tests, 42/42 torture checks, no policy regressions and zero scan hazards. Preserve the 188 hostile cases, mutation checks, 60 everyday commands and hook and dispatch contracts. Checks 29–36 cover the 13 reported commands, home paths and links, executables, scripts, variables, loops, substitutions and API reads. Checks 37–42 cover key arguments, isolation, links, invalid exemptions, directory layers and all six CLI modes. Repeat the functional gates on macOS and Linux. Use synthetic data for tests and keep the distinction between fixture parity and live provider integration explicit.
+Require zero lint findings, 65/65 unit tests, 44/44 torture checks, 20/20 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, over 1,000 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.

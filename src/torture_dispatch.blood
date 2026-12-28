@@ -38,8 +38,8 @@ fn sentinel_case(root: str, block: bool) -> bool needs { std.sys.Fs, std.sys.Pro
             std.sys.Fs.read_text(log)?.contains("\"action\":\"allow\"")
     }
     std.sys.write_text(policy,"[[rules]]\nid='review'\nmatch_cmd='ls'\naction='defer'\n[[escalate]]\nname='all'\nalways=true")?
-    for raw in [r#"{"tool_name":"Read","tool_input":{"file_path":".env"}}"#,r#"{"command":"rm -rf /"}"#,r#"{"command":"ls"}"#] {
-        let code = if raw.contains(".env") { "secret" } else if raw.contains("rm") { "destructive" } else { "review" }
+    for raw in [r#"{"tool_name":"Read","tool_input":{"file_path":".env"}}"#,r#"{"command":"rm -rf /"}"#,r#"{"command":"ls"}"#,r#"{"command":"gh auth token"}"#,r#"{"command":"gh pr merge 7 --admin"}"#] {
+        let code = if raw.contains(".env") { "secret" } else if raw.contains("rm") { "destructive" } else if raw.contains("auth") { "gh-secret" } else if raw.contains("admin") { "admin-merge" } else { "review" }
         if !blocked(cli_fixture(args,raw,"")?,code) || std.sys.Fs.exists(marker)? { return false }
     }
     let records = std.sys.Fs.read_text(log)?

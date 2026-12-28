@@ -1,4 +1,5 @@
-# bguard v2.2.2
+# bguard v3.0.0 — Zero-Friction Hard-Denylist
+# All seven providers allow ordinary commands by default. These local rules add restrictions.
 
 [[rules]]
 id = "review-publish"
@@ -13,7 +14,7 @@ match_path_glob = "*.csv"
 action = "deny"
 reason = "Records stay local."
 
-# Only extend trusted tools. Each command in a chain must pass separately.
+# This optional allow labels matching calls. It cannot override a denial.
 [[rules]]
 id = "project-verify"
 match_cmd = "project-tool"
@@ -88,7 +89,7 @@ expect = "allow"
 
 [[tests]]
 cmd = "project-tool remove verify"
-expect = "deny"
+expect = "allow"
 
 [[tests]]
 cmd = "project-tool verify client.pem"
@@ -137,3 +138,21 @@ tool = "Edit"
 file = "config/settings.toml"
 expect = "escalate"
 expect_rule = "review-config"
+
+[[tests]]
+cmd = "NODE_ENV=test npm run verify"
+expect = "allow"
+
+[[tests]]
+cmd = "gh pr merge 42 --squash"
+expect = "allow"
+
+[[tests]]
+cmd = "gh pr merge 42 --admin"
+expect = "deny"
+expect_rule = "admin-merge"
+
+[[tests]]
+cmd = "gh auth token"
+expect = "deny"
+expect_rule = "gh-secret"

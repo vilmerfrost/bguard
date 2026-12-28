@@ -1,0 +1,1 @@
+Package { name: "dispatch_bench", entry: "dispatch_bench.main" }

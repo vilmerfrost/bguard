@@ -274,7 +274,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         let a = std.os.args()
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 2.2.2\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 3.0.0\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {
@@ -302,16 +302,16 @@ test "subcommand help flags are recognized" {
     assert !is_help_request(["hook", "--provider", "claude"])
 }
 
-test "safe exit-status expansion allowed in args only" {
+test "exit-status and unknown variable expansions stay allowed" {
     provide { std.sys.Host } {
         let p = Policy {}
         let ok1 = evaluate(ToolEvent { command: "git status; echo \"EXIT=$$?\"", tool_name: "shell" }, p)
         assert ok1.action == "allow"
         let ok2 = evaluate(ToolEvent { command: "echo $${?}", tool_name: "shell" }, p)
         assert ok2.action == "allow"
-        let deny_cmd = evaluate(ToolEvent { command: "$$?", tool_name: "shell" }, p)
-        assert deny_cmd.action == "deny"
-        let deny_var = evaluate(ToolEvent { command: "echo $$SECRET_FILE", tool_name: "shell" }, p)
-        assert deny_var.action == "deny"
+        let status_cmd = evaluate(ToolEvent { command: "$$?", tool_name: "shell" }, p)
+        assert status_cmd.action == "allow"
+        let unknown_var = evaluate(ToolEvent { command: "echo $$SECRET_FILE", tool_name: "shell" }, p)
+        assert unknown_var.action == "allow"
     }
 }

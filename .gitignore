@@ -2,3 +2,5 @@
 /bguard
 /bguard-linux
 *.jsonl
+/dispatch-bench
+/bench/.blood/

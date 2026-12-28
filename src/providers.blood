@@ -6,7 +6,7 @@ pub struct ToolEvent {
     provider: str = "auto",
     tool_name: str = "shell",
     command: str = "",
-    file_path: str = "",
+    file_path: str = "", pattern: str = "",
     cwd: str = ".",
     args_json: str = "{}",
     expected: str = "", expect_rule: str = "", qualified_tool: str = "",
@@ -26,6 +26,11 @@ fn valid_provider(s: str) -> bool {
 fn scan_json(s: str, mut i: u64, depth: u64, mut fields: Map<str,str>) fails { Invalid, std.json.Bad } {
     if depth > 48 || i >= s.len() { fail Invalid {} }
     let object = s.byte(i) == '{'
+    if s.byte(i) == '"' {
+        let value = std.json.get_str(s,mut i)?
+        if std.text.find_byte_in(value,0,value.len(),0) != value.len() { fail Invalid {} }
+        return
+    }
     if !object && s.byte(i) != '[' { std.json.skip_value(s, mut i)?; return }
     let keys = Set.new<str>()
     i = std.json.skip_ws(s, i + 1)
@@ -33,7 +38,7 @@ fn scan_json(s: str, mut i: u64, depth: u64, mut fields: Map<str,str>) fails { I
         let key = ""
         if object {
             key = std.json.get_str(s, mut i)?
-            if keys.len() >= 4096 || !keys.insert(key.clone()) { fail Invalid {} }
+            if std.text.find_byte_in(key,0,key.len(),0) != key.len() || keys.len() >= 4096 || !keys.insert(key.clone()) { fail Invalid {} }
             i = std.json.skip_ws(s, std.json.skip_ws(s, i) + 1)
         }
         let start = i
@@ -144,6 +149,7 @@ fn envelope(raw: str, mut e: ToolEvent, depth: u64) fails { Invalid, std.json.Ba
         envelope(body, mut e, depth + 1)?
         return
     }
+    if e.tool_name == "Glob" { e.pattern = string_value(pick(m,["pattern"])?)? }
     // Search tools default to the event directory when their path is omitted.
     if file == "" && cmd == "" && one(e.tool_name, ["Grep","Glob"]) && m.contains("pattern") {
         let _ = string_value(pick(m,["pattern"])?)?

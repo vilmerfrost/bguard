@@ -1,0 +1,58 @@
+namespace bguard
+
+// These are inputs to evaluate, never commands run by the test process.
+fn frictionless() -> bool needs { std.sys.Fs, std.sys.Env } {
+    for s in ["NODE_ENV=test npm test","TEST_WARM_PG=1 btest","PORT=3000 node server","PYTHONPATH=. pytest",
+        "# comment\ngit status # cat .env","ls src/*.ts","ls src/[ab]?.{ts,js}","echo {1..5}","! git diff --quiet",
+        "if true; then echo ok; elif false; then echo no; else :; fi",
+        r#"for f in a b; do echo "$f"; done && echo done"#,"while false; do echo ok; done",
+        "until true; do :; done","case x in a|b) echo yes;; *) echo no;; esac","{ echo ok; }",
+        "[[ -f README.md ]] && [ -d src ]","(( n++ ))","(( flags = 1 << 2 ))",r#"echo $((1 << 2))"#,"echo ok & wait","ls |& head",
+        r#"x=hello; echo "$x""#,r#"BRANCH=$(git rev-parse HEAD); echo "$BRANCH""#,
+        r#"echo "$PATH" "$PORT" "$VIRTUAL_ENV" "$?" "$1" "$@" "$FOO""#,
+        r#"echo "${FOO:-bar}""#,r#"git diff $(git merge-base main HEAD)"#,r#"kill $(cat /tmp/pid)"#,
+        "diff <(sort a) <(sort b)","tee >(wc -c)","cat <<EOF\none\\two\nEOF",
+        "cat <<'EOF'\nthis isn't code\\\nEOF","cat <<-EOF\n\tone\\two\n\tEOF",
+        "rm -f /tmp/test.txt","rm -rf ./dist","rm -rf build","rm -rf node_modules","rm foo.tmp","rmdir empty_dir",
+        "unlink tmpfile","chmod +x scripts/foo.sh","chmod 600 /tmp/cache.json","chown user ./file",
+        "git pull","git merge feature","git stash","git checkout -b feat","git restore file","git reset --hard",
+        "git rebase main","git clean -df","git cherry-pick HEAD","git apply patch","git mv a b","git rm file",
+        "git init","git clone repo","git worktree list","git submodule update","git reflog","git config foo.bar baz",
+        "git branch -D old","git tag -d old","git remote add origin url","git remote set-url origin url",
+        "git push origin feature","git push --follow-tags --signed origin feature","gh pr merge 42 --squash",
+        "gh api 'repos/o/r/pulls?state=open'","gh api -X PATCH repos/o/r -f name=x -F active=true --jq .id",
+        "gh run list","gh issue view 1","gh release list","gh workflow list","gh status","gh extension list",
+        "gh search prs test","gh repo view","gh pr create","gh pr checks","gh pr diff","gh pr edit","gh pr comment",
+        "npm run db:migrate","pnpm --filter web test","jq . package.json","sed -n '1,5p' README.md","docker ps",
+        "cd web; npm test","cat ../README.md","cat ../other-repo/README.md","bash /tmp/test.sh","awk 1 data",
+        "psql -c 'select 1'","curl example.org","python3 -V","npx test","uv run check","go build","make VAR=1",
+        "cargo clean","./any/script.sh","/any/path/bin","new-tool --new-flag"] {
+        if action(s) != "allow" { return false }
+    }
+    true
+}
+
+fn denied_as(code: str, inputs: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for cmd in inputs {
+        if evaluate(ToolEvent { command: cmd.clone() },Policy {}).deny_code != code { return false }
+    }
+    true
+}
+
+fn hard_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    denied_as("secret",["cat ../.env","cat ../../.ssh/id_ed25519","cat .aws/config","cat .netrc","cat .pypirc",
+        "cat .npmrc",r#"f=.env; cat "$f""#,r#"f=.en; cat "${f}v""#,r#"cat "$HOME/.env""#,
+        "if true; then cat .env; fi",r#"for f in ok .env; do cat "$f"; done"#,r#"for f in {ok,client.pem}; do echo "$f"; done"#,"cat <(cat .env)",
+        "tee >(cat .env)","gh api repos/o/r -F file=@prod.env","echo x > .env","cat <<EOF\n$$(cat .env)\nEOF"]) &&
+    denied_as("git-push",["git push --force-with-lease=main:x","git push --force-if-includes","git push -d origin x",
+        "git push -uf","git push origin +HEAD:main","git push :old","git -c foo.bar=baz -C repo push --prune",
+        "if true; then git push -f; fi","true && for a in b; do git push --mirror; done | cat",
+        "case x in x) git push -f;; esac","while true; do git push --delete; done","(git push -f)",
+        "cat <<'EOF' | bash\ngit push --mirror\nEOF","sh <<-'EOF'\n\tgit push -f\n\tEOF",r#"$'git\x20push' --force"#,"env A=1 timeout 5 sudo nice nohup command exec git push -f"]) &&
+    denied_as("admin-merge",["gh pr merge 42 --admin","gh -R o/r pr merge 7 --adm"]) &&
+    denied_as("gh-secret",["gh auth token","gh secret list","gh --repo o/r ssh-key list","gh --hostname example.org gpg-key list"]) &&
+    denied_as("destructive",["dd","mkfs","mkfs.ext4","shred","rm -rf /","rm -rf ~","rm -rf ~/*",r#"rm -rf "$HOME""#,
+        "rm -rf /*","rm -rf .","rm -rf ./","rm -rf ..","rm -rf ../*","rm -rf *","rm /usr/bin/test",
+        "rmdir /Users","unlink /bin/foo","rm --no-preserve-root x","rm /tmp/../etc","chmod 777 /etc",
+        "chmod -R 777 .","chown -R user ..","chmod 777 /System/Library"])
+}

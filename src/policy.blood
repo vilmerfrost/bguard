@@ -25,7 +25,7 @@ pub struct Verdict {
     action: str = "allow",
     rule: str = "default",
     deny_code: str = "",
-    reason: str = "recognized operation",
+    reason: str = "no denial matched",
     commands: Vec<Command> = [],
     escalate: bool = false, escalate_rule: str = "",
 }
@@ -35,47 +35,33 @@ fn deny(id: str, reason: str) -> Verdict {
 }
 
 fn fence() -> bsafe.fence.FencePolicy {
-    bsafe.fence.FencePolicy { extra_deny_globs: [".env*","*.pfx","*.p12","*.pem","*.key"] }
+    bsafe.fence.FencePolicy { extra_deny_globs: [".env*",".ssh",".aws",".netrc",".npmrc",".pypirc","*.pfx","*.p12","*.pem","*.key"] }
 }
 
-// Missing leaf names are common for writes and non-path arguments. Walk the
-// existing prefix as well, so a dangling link never becomes a missing leaf.
-fn safe_path(root: str, path: str) -> bool needs { std.sys.Fs } {
-    if path.len() > 4096 || path.contains("\\") { return false }
-    inspect_path(root,path,false)
-}
-
-// A command word can be prose or a regex. Still fence its spelling (including
-// backslash-separated components) and inspect real links before treating a
-// name-too-long error as text. File events and redirects stay strict.
-fn inspect_path(root: str, path: str, text: bool) -> bool needs { std.sys.Fs } {
+// Check the user spelling before folding .., then check the link destination.
+// resolve keeps missing suffixes, so writes through directory links work too.
+fn safe_path(root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if path == "" { return true }
-    if path.starts_with("~") || path.replace("\\","/").split("/").contains("..") { return false }
-    let absolute = path.starts_with("/")
-    let base = if absolute { "/" } else { root.clone() }
-    let rel = if absolute { path[1..].clone() } else { path.clone() }
-    if rel == "" || rel == "." { return true }
     let policy = fence()
-    if !(bsafe.fence.check_path(policy,rel) is .Allow) { return false }
-    let prefix = ""
-    for part in rel.split("/") {
-        if part == "" || part == "." { continue }
-        prefix = std.path.join(prefix, part)
-        let full = std.path.join(base,prefix)
-        let st = try { std.sys.Fs.stat(full)? } catch {
-            std.sys.IoError { kind, .. } => {
-                if text && kind is .Other { code } { return code == std.os.ENAMETOOLONG }
-                return kind is .NotFound
-            }
-        }
-        if st.kind is .Symlink {
-            let resolved = bsafe.pinned.resolve_safe(policy,base,prefix) ?? { return false }
-            if !(bsafe.fence.check_path(policy,resolved.path) is .Allow) { return false }
-            if resolved.stat.kind is .File && resolved.stat.nlink > 1 { return false }
-        }
-        if st.kind is .File && st.nlink > 1 { return false }
-    }
-    true
+    if !(bsafe.fence.check_path(policy,path) is .Allow) { return false }
+    let full = std.path.join(root,path)
+    let real = std.sys.Fs.resolve(full) ?? std.path.normalize(full)
+    if real != full && !(bsafe.fence.check_path(policy,real) is .Allow) { return false }
+    let st = std.sys.Fs.stat(real) ?? { return true }
+    if !(st.kind is .File) || st.nlink <= 1 { return true }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !inside(root,real) && !(home.starts_with("/") && inside(home,real)) { return true }
+    // Package managers intentionally share immutable files. The name and
+    // destination fences above still apply, even in package stores.
+    real.contains("/node_modules/") || real.contains("/.pnpm/") ||
+        real.starts_with("/opt/homebrew/") || real.starts_with("/nix/")
+}
+
+fn directory_path(root: str, dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    if dir == "" || dir == "." { return root.clone() }
+    if !safe_path(root,dir) { fail Invalid {} }
+    let full = std.path.join(root,dir)
+    std.sys.Fs.resolve(full) ?? std.path.normalize(full)
 }
 
 fn operand(w: str) -> str {
@@ -85,98 +71,24 @@ fn operand(w: str) -> str {
     val
 }
 
-fn safe_argument(root: str, w: str) -> bool needs { std.sys.Fs } {
-    if !inspect_path(root,w,true) { return false }
+fn safe_argument(root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !safe_path(root,w) { return false }
     let part = operand(w)
     if w.contains(":") {
-        for piece in w.split(":") { if !inspect_path(root,operand(piece),true) { return false } }
+        for piece in w.split(":") { if !safe_path(root,operand(piece)) { return false } }
     }
-    if w != part && !inspect_path(root,part,true) { return false }
+    if w != part && !safe_path(root,part) { return false }
+    if part.contains("=@") {
+        for piece in part.split("=@") { if !safe_path(root,piece) { return false } }
+    }
+    if part.starts_with("~/") {
+        let expanded = marker_path(part,root) ?? part.clone()
+        if !safe_path(root,expanded) { return false }
+    }
     if w.starts_with("-") && !w.starts_with("--") && w.len() > 2 && w.is_char_boundary(2) {
-        if !inspect_path(root,operand(w[2..].clone()),true) { return false }
+        if !safe_path(root,operand(w[2..].clone())) { return false }
     }
     true
-}
-
-fn risky_push(a: Vec<str>, verb: u64) -> bool {
-    for i in verb + 1..a.len() {
-        let w = a[i]
-        if w.starts_with("+") || w.starts_with(":") { return true }
-        if w.starts_with("-") && !one(w, ["--","-u","--set-upstream","--tags","--follow-tags","-v","-q","--verbose","--quiet","--dry-run","-n","--atomic","--porcelain","--progress","--no-progress"]) { return true }
-    }
-    false
-}
-
-// Only a command-specific allow can extend the vocabulary. A selector for a
-// verb must match its actual position, never a later operand or sibling call.
-fn extends_command(p: Policy, e: ToolEvent, c: Command, verb: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let name = base_name(c.argv[0])
-    for r in p.rules {
-        if r.action != "allow" || (r.cmd != name && (r.exec == "" || verb != 0)) { continue }
-        if r.arg == "" {
-            if verb != 0 { continue }
-        } else {
-            let at: u64 = if verb == 0 { 1 } else { verb }
-            if at >= c.argv.len() || c.argv[at] != r.arg { continue }
-        }
-        if matches(r,e,c,"") && (triggered(r,e.cwd) ?? false) { return true }
-    }
-    false
-}
-
-fn directory_path(root: str, dir: str) -> str needs { std.sys.Fs } fails { Invalid } {
-    if dir == "" || dir == "." { return root.clone() }
-    if !safe_path(root,dir) { fail Invalid {} }
-    let path = std.sys.Fs.resolve(std.path.join(root,dir)) ?? { fail Invalid {} }
-    if !(bsafe.fence.check_path(fence(),path) is .Allow) { fail Invalid {} }
-    let st = std.sys.Fs.stat(path) ?? { fail Invalid {} }
-    if !(st.kind is .Dir) { fail Invalid {} }
-    path
-}
-
-fn risky_git_option(verb: str, flag: str) -> bool {
-    let short = flag.starts_with("-") && !flag.starts_with("--")
-    if verb == "grep" { return flag.starts_with("--open-files-in-pager") || (short && flag.contains("O")) }
-    if one(verb, ["branch","tag","switch"]) {
-        if flag.starts_with("--force") || flag.starts_with("--delete") || flag == "--discard-changes" { return true }
-        if short && (flag.starts_with("-f") || flag.starts_with("-C")) { return true }
-        if verb != "switch" && short && (flag.contains("d") || flag.contains("D")) { return true }
-    }
-    false
-}
-
-fn git_command(c: Command, root: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs, std.sys.Env } {
-    let a = c.argv
-    let dir = root.clone()
-    let i: u64 = 1
-    while i < a.len() {
-        let w = a[i]
-        if w == "-C" {
-            if i + 1 >= a.len() { break }
-            dir = directory_path(dir,a[i + 1]) ?? { return deny("cwd","unsafe git directory") }
-            i += 2
-            continue
-        }
-        if one(w, ["--version","--help","-h","-v"]) && i + 1 == a.len() { return Verdict {} }
-        if one(w, ["--no-pager","--no-optional-locks","--literal-pathspecs"]) { i += 1; continue }
-        if w.starts_with("-") || one(w, ["reset","clean","rm","restore","config","alias","filter-branch","update-ref","reflog","rebase","checkout","worktree","submodule"]) { break }
-        if w == "push" && risky_push(a,i) { return deny("git-push","forced or deleting push") }
-        let remote_verb = w == "remote"
-        for j in i + 1..a.len() {
-            let flag = a[j]
-            if dir != root && !safe_argument(dir,flag) { return deny("secret","unsafe git argument") }
-            if risky_git_option(w,flag) { return deny("git-option","unsafe git option") }
-            if remote_verb && !flag.starts_with("-") {
-                if !one(flag, ["show","get-url"]) { return deny("git-remote","unsupported remote change") }
-                remote_verb = false
-            }
-        }
-        if one(w, ["status","diff","show","log","branch","rev-parse","ls-files","ls-tree","describe","remote","shortlog",
-            "push","version","blame","grep","tag","fetch","add","commit","switch","rev-list","diff-tree","cat-file",
-            "merge-base","show-ref","check-ignore"]) || extends_command(p,e,c,i) { return Verdict {} }
-        break
-    }
-    deny("unknown","unsupported git invocation")
 }
 
 fn lower_ascii(s: str) -> str {
@@ -188,123 +100,8 @@ fn lower_ascii(s: str) -> str {
     result
 }
 
-fn api_endpoint(w: str) -> bool {
-    let path = lower_ascii(w)
-    if path == "" || path == "/" || path.contains("//") || path.contains("secret") ||
-        path.contains("key") || path.contains("merge") { return false }
-    for i in 0..path.len() {
-        let b = path.byte(i)
-        if !ident_byte(b,false) && b != '/' && b != '-' && b != '.' { return false }
-    }
-    !path.split("/").contains(".")
-}
-
-// Accept one endpoint and a small set of read options. In particular no
-// request data, method overrides through headers, or ambiguous flag bundles.
-fn read_api(a: Vec<str>) -> bool {
-    let endpoint = false
-    let i: u64 = 2
-    while i < a.len() {
-        let w = a[i]
-        i += 1
-        if one(w,["--paginate","--silent","--include","-i","--slurp"]) { continue }
-        if w.starts_with("-X") || w == "--method" || w.starts_with("--method=") {
-            let method = ""
-            if w == "-X" || w == "--method" {
-                if i == a.len() { return false }
-                method = a[i].clone()
-                i += 1
-            } else if w.starts_with("-X") { method = w[2..].clone() }
-            else { method = w[9..].clone() }
-            if !one(lower_ascii(method),["get","head"]) { return false }
-            continue
-        }
-        if one(w,["-H","--header","-q","--jq"]) {
-            if i == a.len() || a[i] == "" || a[i].starts_with("-") { return false }
-            if w == "-H" || w == "--header" {
-                let header = lower_ascii(a[i])
-                if header.contains("\r") || header.contains("\n") ||
-                    (!header.starts_with("accept:") && !header.starts_with("x-github-api-version:")) { return false }
-            }
-            i += 1
-            continue
-        }
-        if w.starts_with("--jq=") && w.len() > 5 { continue }
-        if w.starts_with("-") || endpoint || !api_endpoint(w) { return false }
-        endpoint = true
-    }
-    endpoint
-}
-
-fn gh_command(c: Command, p: Policy, e: ToolEvent) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let a = c.argv
-    let i: u64 = 1
-    while i < a.len() {
-        let w = a[i]
-        if one(w, ["-R","--repo","--hostname"]) {
-            if i + 1 >= a.len() || a[i + 1] == "" || a[i + 1].starts_with("-") { return false }
-            i += 2
-            continue
-        }
-        if (w.starts_with("--repo=") && w.len() > 7) || (w.starts_with("--hostname=") && w.len() > 11) ||
-            (w.starts_with("-R") && w.len() > 2) { i += 1; continue }
-        if one(w, ["--version","--help","-h"]) { return i + 1 == a.len() }
-        if w == "pr" { return true }
-        if w == "api" { return i == 1 && read_api(a) }
-        if w.starts_with("-") || one(w, ["repo","workflow","alias","auth","extension","secret","ssh-key","gpg-key"]) { return false }
-        return extends_command(p,e,c,i)
-    }
-    false
-}
-
-fn external_option(name: str, w: str) -> bool {
-    if w.starts_with("--pre=") || w == "--pre" || w == "--ext-diff" || w.starts_with("--exec") ||
-        w.starts_with("--upload-pack") || w.starts_with("--receive-pack") || w.starts_with("--filter=") { return true }
-    if name == "rg" { return w.starts_with("--pre") || w.starts_with("--hostname-bin") }
-    if name == "sort" { return w.starts_with("--compress-program") }
-    if name == "make" {
-        return w.starts_with("--eval") || w.starts_with("-E") || w.starts_with("--file") ||
-            w.starts_with("--makefile") || w.starts_with("-f") || w.contains("=")
-    }
-    if one(name, ["npm","pnpm","yarn","bun","cargo"]) {
-        return one(w, ["-e","-c","-f"]) || w.starts_with("--eval") || w.replace("_","-").starts_with("--script-shell") ||
-            w.starts_with("--config") || w.starts_with("--force")
-    }
-    false
-}
-
-fn destructive_task(w: str) -> bool {
-    one(w, ["publish","unpublish","remove","rm","uninstall","delete","destroy","clean","distclean","purge","exec",
-        "x","dlx","eval","login","logout","config","owner","yank"])
-}
-
-fn developer_command(c: Command, p: Policy, e: ToolEvent) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let a = c.argv
-    let name = base_name(a[0])
-    if a.len() < 2 { return name == "make" }
-    let w = a[1]
-    if name == "make" {
-        for arg in a { if destructive_task(arg) { return false } }
-        return true
-    }
-    if one(w, ["--version","-v","-V","--help","-h"]) { return a.len() == 2 }
-    if destructive_task(w) || w.starts_with("-") { return false }
-    if w == "help" { return true }
-    if name == "cargo" {
-        return one(w, ["check","test","build","fmt","clippy","doc","bench","tree","metadata","version","run"]) || extends_command(p,e,c,1)
-    }
-    if w == "run" || w == "run-script" {
-        if a.len() == 2 { return true }
-        if destructive_task(a[2]) || a[2].starts_with("-") { return false }
-        return one(a[2], ["build","test","lint","format","check","typecheck","dev","start","test:unit","test:e2e","build:prod"]) ||
-            extends_command(p,e,c,2)
-    }
-    return one(w, ["test","t","build","lint","format","check","typecheck","dev","start","install","ci","list","ls","audit","outdated","why","version"]) ||
-        extends_command(p,e,c,1)
-}
-
 fn destructive_program(name: str) -> bool {
-    one(name,["rm","chmod","rmdir","unlink","chown","dd","mkfs","shred"])
+    name.starts_with("mkfs.") || one(name,["rm","chmod","rmdir","unlink","chown","dd","mkfs","shred"])
 }
 
 fn governed(name: str) -> bool {
@@ -313,81 +110,121 @@ fn governed(name: str) -> bool {
             "sudo","env","timeout","nohup","nice","command","exec","xargs","builtin"])
 }
 
-// Keep project links inside the event directory and home-bin links inside
-// HOME. A link to a governed command must preserve the name used by hard().
-fn safe_program(root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if !safe_path(root,path) { return false }
-    if !path.contains("/") || system_bin(path) { return true }
-    if inside(root,path) {
-        if !safe_path(root,std.path.relative(root,path)) { return false }
-    } else if path.starts_with("/") {
-        let home = std.sys.Env.var("HOME") ?? { return false }
-        if !home.starts_with("/") || !(std.path.parent(path) ?? "").ends_with("/bin") || !safe_path(home,std.path.relative(home,path)) { return false }
+fn risky_push(a: Vec<str>, verb: u64) -> bool {
+    for i in verb + 1..a.len() {
+        let w = a[i]
+        if w.starts_with("+") || w.starts_with(":") { return true }
+        if one(w.split("=")[0],["--force","--force-with-lease","--force-if-includes","--mirror","--prune","--delete"]) { return true }
+        if w.starts_with("-") && !w.starts_with("--") {
+            for j in 1..w.len() {
+                let b = w.byte(j)
+                if b == 'o' || b == 'r' { break }
+                if b == 'f' || b == 'd' { return true }
+            }
+        }
     }
-    let resolved = std.sys.Fs.resolve(std.path.join(root,path)) ?? { return false }
-    let name = lower_ascii(base_name(resolved))
-    !governed(name) || name == base_name(path)
+    false
+}
+
+fn git_command(a: Vec<str>, root: str) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+    let dir = root.clone()
+    let i: u64 = 1
+    while i < a.len() {
+        let w = a[i]
+        if !w.starts_with("-") {
+            if w == "push" && risky_push(a,i) { return deny("git-push","forced or deleting push") }
+            break
+        }
+        i += 1
+        if w.starts_with("-C") {
+            let path = w[2..].clone()
+            if path == "" && i < a.len() { path = a[i].clone(); i += 1 }
+            dir = directory_path(dir,path) ?? { return deny("secret","unsafe git directory") }
+        } else if one(w,["-c","--config-env","--git-dir","--work-tree","--namespace","--super-prefix","--exec-path"]) && i < a.len() {
+            i += 1
+        }
+    }
+    if dir != root {
+        for w in a { if !safe_argument(dir,w) { return deny("secret","unsafe git argument") } }
+    }
+    Verdict {}
+}
+
+fn gh_command(a: Vec<str>) -> Verdict {
+    let i: u64 = 1
+    while i < a.len() && a[i].starts_with("-") {
+        if one(a[i],["-R","--repo","--hostname"]) { i += 1 }
+        i += 1
+    }
+    if i < a.len() && one(a[i],["auth","secret","ssh-key","gpg-key"]) {
+        return deny("gh-secret","blocked forge credential operation")
+    }
+    if a.contains("merge") {
+        for w in a { if w.starts_with("--adm") { return deny("admin-merge","admin merge") } }
+    }
+    Verdict {}
+}
+
+fn critical(path: str, home: str) -> bool {
+    if one(path,["/","/*","~","~/*","/etc","/usr","/bin","/sbin","/System","/Library","/var","/boot","/home","/Users","/root"]) { return true }
+    if home != "" && (path == home || path == "$home/*") { return true }
+    for prefix in ["/etc/","/usr/","/bin/","/sbin/","/System/"] {
+        if path.starts_with(prefix) { return true }
+    }
+    false
+}
+
+fn destructive(name: str, a: Vec<str>, root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let permissions = one(name,["chmod","chown"])
+    if !permissions && !one(name,["rm","unlink","rmdir"]) { return true }
+    let recursive = a.contains("--recursive")
+    let home = std.sys.Env.var("HOME") ?? ""
+    for w in a {
+        if w.starts_with("-") && !w.starts_with("--") && w.contains("R") { recursive = true }
+    }
+    for i in 1..a.len() {
+        let w = a[i]
+        if !permissions && w == "--no-preserve-root" { return true }
+        if w.starts_with("-") || w == "" { continue }
+        let path = std.path.normalize(w)
+        if (!permissions && one(path,["*","../*"])) || ((!permissions || recursive) && one(path,[".",".."])) { return true }
+        if critical(path,home) { return true }
+        let abs = std.path.join(root,w)
+        let real = std.sys.Fs.resolve(abs) ?? std.path.normalize(abs)
+        if critical(real,home) && (path != "." && path != ".." || !permissions || recursive) { return true }
+    }
+    false
 }
 
 fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
-    let root = directory_path(cwd,c.directory) ?? { return deny("cwd","unsafe shell directory") }
+    let root = directory_path(cwd,c.directory) ?? { return deny("secret","unsafe shell directory") }
     for w in c.wrapper_args {
         if !safe_argument(root,w) { return deny("secret","unsafe wrapper argument") }
-        if w.contains("/") && c.wrappers.contains(base_name(w)) && !safe_program(root,w) { return deny("secret","unsafe wrapper") }
     }
     for target in c.redirects {
-        if !safe_path(root,target) || !safe_argument(root,target) { return deny("secret","unsafe redirection") }
+        if !safe_argument(root,target) { return deny("secret","unsafe redirection") }
     }
     for env in c.assignments {
-        if !safe_argument(root,env) || !env.starts_with("FOO=") && !env.starts_with("LANG=") && !env.starts_with("LC_ALL=") &&
-            !env.starts_with("CI=") && !env.starts_with("TERM=") { return deny("environment","untrusted environment") }
-    }
-    if a.is_empty() { return deny("syntax","missing executable") }
-    let name = base_name(a[0])
-    if name == "gh" && a.contains("merge") {
-        for w in a { if w.starts_with("--adm") { return deny("admin-merge","admin merge") } }
-    }
-    if destructive_program(name) { return deny("destructive","removal or permission change") }
-    if name == "cd" && (a.len() != 2 || !safe_path(root,a[1])) { return deny("cwd","unsafe shell directory") }
-    if !safe_program(root,a[0]) { return deny("secret","unsafe executable") }
-    if c.needs_exec {
-        let selected = for r in p.rules {
-            if r.exec != "" && matches(r,e,c,"") && (triggered(r,cwd) ?? false) { break true }
-        } else { false }
-        if !selected { return deny("syntax","unapproved absolute executable") }
+        if !safe_argument(root,env) { return deny("secret","unsafe assignment") }
     }
     for i in 0..a.len() {
         let w = a[i]
         if !safe_argument(root,w) && (i == 0 || !exempt_argument(p,e,c,root,w)) {
             return deny("secret","unsafe argument or link")
         }
-        if external_option(name,w) { return deny("dynamic","external program option") }
     }
-    // The parser rejects substitution in command positions and redirects.
-    // Each inner command is also present in decide's complete command list.
-    if c.dynamic && (!one(name,["echo","printf"]) || c.wrappers.contains("xargs") ||
-        (a[0].contains("/") && !system_bin(a[0])) ||
-        (name == "printf" && (a.len() < 2 || a[1].starts_with("-v") || a[1].contains("<substitution>")))) {
-        return deny("dynamic","runtime arguments cannot be resolved")
+    if a.is_empty() { return Verdict {} }
+    let name = lower_ascii(base_name(a[0]))
+    if a[0].contains("/") {
+        if (try std.sys.Fs.resolve(std.path.join(root,a[0]))) is .Ok(real) {
+            let alias = lower_ascii(base_name(real))
+            if destructive_program(alias) || one(alias,["git","gh"]) { name = alias.clone() }
+        }
     }
-    if shell_name(name) && !c.wrappers.contains(name) {
-        let at = shell_operand(a,1) ?? { return deny("syntax","missing script") }
-        if !safe_path(root,a[at]) { return deny("secret","unsafe script") }
-    }
-    if name == "git" {
-        return git_command(c,root,p,e)
-    } else if name == "gh" {
-        if !gh_command(c,p,e) { return deny("unknown","unsupported forge invocation") }
-    } else if one(name, ["npm","pnpm","yarn","bun","cargo","make"]) {
-        if !developer_command(c,p,e) { return deny("unknown","unsupported developer command") }
-    } else if a[0].contains("/") && !system_bin(a[0]) {
-        // wrapped limits this extension to explicit project and home-bin paths.
-        // All governed basenames, arguments and paths have already been checked.
-        return Verdict {}
-    } else if !one(name, ["cd","blood","pytest","ls","cat","head","tail","less","more","grep","rg","base64","xxd","od","strings","wc","sort","uniq","cut","echo","printf","pwd","true","false","date","whoami","uname","which","stat","file","diff","sh","dash","bash","zsh","ksh","eval"]) && !extends_command(p,e,c,0) {
-        return deny("unknown","unsupported executable")
-    }
+    if name == "git" { return git_command(a,root) }
+    if name == "gh" { return gh_command(a) }
+    if destructive_program(name) && destructive(name,a,root) { return deny("destructive","catastrophic operation") }
     Verdict {}
 }
 
@@ -422,18 +259,22 @@ fn triggered(r: Rule, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } fails 
 
 fn matches(r: Rule, e: ToolEvent, c: Command, resolved: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !r.tools.is_empty() && !r.tools.contains(e.tool_name) { return false }
-    if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) { return false }
+    if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) {
+        if r.action == "allow" || !c.wrappers.contains(r.cmd) { return false }
+    }
     if r.exec != "" && !exec_matches(r.exec,e,c) { return false }
     if r.arg != "" {
         if c.argv.len() < 2 { return false }
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
-        if !found { return false }
+        if !found && (r.action == "allow" || !c.wrapper_args.contains(r.arg)) { return false }
     }
     if r.globs.is_empty() { return true }
     for pattern in r.globs {
-        if glob_matches(pattern,e.file_path) || glob_matches(pattern,resolved) { return true }
+        if glob_matches(pattern,e.file_path) || glob_matches(pattern,e.pattern) || glob_matches(pattern,resolved) { return true }
         if e.file_path.starts_with("/") && e.cwd.starts_with("/") && glob_matches(pattern,std.path.relative(e.cwd,e.file_path)) { return true }
         for w in c.argv { if glob_matches(pattern,operand(w)) { return true } }
+        for w in c.assignments { if glob_matches(pattern,operand(w)) { return true } }
+        for w in c.wrapper_args { if glob_matches(pattern,operand(w)) { return true } }
         for w in c.redirects { if glob_matches(pattern,w) { return true } }
     }
     false
@@ -442,10 +283,9 @@ fn matches(r: Rule, e: ToolEvent, c: Command, resolved: str) -> bool needs { std
 fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     if e.cwd.len() > 4096 || !(bsafe.fence.check_path(fence(),e.cwd) is .Allow) { return deny("cwd","unsafe working directory") }
     let root = try { std.sys.Fs.resolve(e.cwd)? } catch { std.sys.IoError { .. } => return deny("cwd","unresolved working directory") }
-    let st = std.sys.Fs.stat(root) ?? { return deny("cwd","unavailable working directory") }
-    if !(st.kind is .Dir) { return deny("cwd","expected a directory") }
     if !(bsafe.fence.check_path(fence(),root) is .Allow) { return deny("cwd","unsafe working directory") }
-    if !safe_path(root,e.file_path) { return deny("secret","unsafe file or link") }
+    let file = marker_path(e.file_path,root) ?? e.file_path.clone()
+    if (e.file_path != "" && !safe_path(root,file)) || (e.pattern != "" && !safe_path(file,e.pattern)) { return deny("secret","unsafe file or link") }
     for c in cmds {
         let v = hard(c,root,p,e)
         if v.action == "deny" { return v }
@@ -455,7 +295,7 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sy
     if e.file_path != "" {
         for r in p.rules {
             if !r.globs.is_empty() {
-                let path = std.sys.Fs.resolve(std.path.join(root,e.file_path)) ?? { return deny("path","unresolved file path") }
+                let path = std.sys.Fs.resolve(file) ?? std.path.normalize(file)
                 resolved = std.path.relative(root,path)
                 if resolved == e.file_path { resolved = "" }
                 break
@@ -482,12 +322,11 @@ pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.
     let cmds = Vec.new<Command>()
     if e.command != "" {
         cmds = try {
-            let scoped = for r in p.rules { if r.exec != "" { break true } } else { false }
-            if scoped || e.command.contains("~") || e.command.contains("$$") {
-                let vars = ShellVars { scoped_exec: scoped, home: std.sys.Env.var("HOME") ?? "", tmp: std.sys.Env.var("TMPDIR") ?? "",
-                    pwd: std.sys.Env.var("PWD") ?? "", user: std.sys.Env.var("USER") ?? "" }
+            if !e.command.contains("~") && !e.command.contains("$$") { parse_shell(e.command)? } else {
+                let vars = ShellVars { home: std.sys.Env.var("HOME") ?? "", tmp: std.sys.Env.var("TMPDIR") ?? "",
+                    pwd: std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone(), user: std.sys.Env.var("USER") ?? "" }
                 parse_with_vars(e.command,mut vars)?
-            } else { parse_shell(e.command)? }
+            }
         } catch { Invalid {} => return deny("syntax","unresolved shell syntax") }
     } else if e.file_path == "" { return deny("event","empty event") }
     let result = decide(e,p,cmds)

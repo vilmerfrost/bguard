@@ -204,7 +204,7 @@ test "direct hook blocks bad policies, audit failures, malformed events and defe
     }
 }
 
-test "conditional extensions keep hard restrictions and respect their predicate" {
+test "conditional allows keep hard restrictions and respect their predicate" {
     provide { std.sys.Host } {
         let p = policy_text(r#"[[rules]]
 id="verify"
@@ -217,7 +217,7 @@ id="all"
 action="allow""#)?
         let e = ToolEvent { command: "project-tool verify" }
         provide { std.sys.Env.Test } {
-            assert evaluate(e,p).action == "deny"
+            assert evaluate(e,p).rule == "all"
             std.sys.Env.TestControl.set("MODE","enabled")
             assert evaluate(e,p).rule == "verify"
             for cmd in ["project-tool verify .env","git push -f","gh pr merge 1 --admin"] {

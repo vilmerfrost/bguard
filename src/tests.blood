@@ -102,3 +102,44 @@ test "provider parity and redacted hook output" {
         }
     }
 }
+
+test "ordinary shell and CLI operations pass through" { provide { std.sys.Host } { assert frictionless() } }
+test "Group A returns specific codes across nested commands" { provide { std.sys.Host } { assert hard_cases() } }
+test "Glob checks its pattern with or without a search path" {
+    provide { std.sys.Host } {
+        for raw in [r#"{"tool_name":"Glob","tool_input":{"path":"src","pattern":"**/.env*"}}"#,
+            r#"{"tool_name":"Glob","tool_input":{"pattern":"*.pem"}}"#] {
+            assert evaluate(normalize(raw,"claude")?,Policy {}).deny_code == "secret"
+        }
+    }
+}
+
+test "package hardlinks and ordinary local hardlinks have distinct outcomes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("links")?
+        defer std.r#test.TempDir.close(move dir)?
+        std.sys.Fs.make_dir_all(dir.join("node_modules/pkg")?)?
+        let source = dir.join("source")?
+        std.sys.write_text(source,"fixture")?
+        for path in ["manual","node_modules/pkg/index.js"] {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(source),std.path.OsPath.from_str(dir.join(path)?))?
+        }
+        let e = ToolEvent { cwd: dir.path().clone(), command: "cat manual" }
+        assert evaluate(e,Policy {}).deny_code == "secret"
+        e.command = "cat node_modules/pkg/index.js"
+        assert evaluate(e,Policy {}).action == "allow"
+    }
+}
+
+test "control syntax retains policy selectors and literal expansions" {
+    provide { std.sys.Host } {
+        let p = Policy { rules: [Rule { id: "review", cmd: "sudo", action: "defer" },
+            Rule { id: "project", cmd: "deploy", action: "deny" }] }
+        assert evaluate(ToolEvent { command: "sudo -n arbitrary" },p).rule == "review"
+        assert evaluate(ToolEvent { command: "true && if test -d src; then deploy; fi" },p).rule == "project"
+        assert evaluate(ToolEvent { command: "git \\\n push --mirror" },p).rule == "git-push"
+        assert evaluate(ToolEvent { command: "cat {public.txt,client.pem}" },p).rule == "secret"
+        assert evaluate(ToolEvent { command: r#"echo "${UNSET:-$(git push -f)}""# },p).rule == "git-push"
+        assert invalid_json(r#"{"command":"ls","meta":"\u0000"}"#)
+    }
+}

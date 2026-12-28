@@ -91,7 +91,7 @@ fn linked_keys(root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Inva
     std.sys.Fs.symlink("outside","$root/keys")?
     if approval(root,cmd,p).deny_code != "secret" { return false }
     let both = policy_text("[[rules]]\nid='ok'\naction='allow'\nmatch_exec='infra/test/approve.sh'\nallow_secret_globs=['keys/*.key','outside/*.key']")?
-    if approval(root,cmd,both).action != "allow" { return false }
+    if approval(root,cmd,both).deny_code != "secret" { return false }
     std.sys.Fs.link_os(std.path.OsPath.from_str("$root/outside/app-login.key"),std.path.OsPath.from_str("$root/alias"))?
     approval(root,cmd,both).deny_code == "secret"
 }
