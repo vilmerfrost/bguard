@@ -205,18 +205,41 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails 
     batch(o,p)?
 }
 
+fn is_help_request(a: Vec<str>) -> bool {
+    if a.len() == 1 && (a[0] == "--help" || a[0] == "-h") { return true }
+    a.len() == 2 && one(a[0], ["check","hook","explain","replay","test-policy","torture-check"])
+        && (a[1] == "--help" || a[1] == "-h")
+}
+
+fn usage_text() -> str {
+    "bguard hook --provider claude [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl]\nbguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]\nbguard explain [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]\nbguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]\nbguard test-policy [FILE] [--policy-dir DIR] [--json]\nbguard torture-check --all\nbguard --version\nProviders: auto claude codex antigravity muse droid cursor mcp\n"
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let a = std.os.args()
-        if a.len() == 1 && a[0] == "--version" {
+        if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
             std.sys.Stdio.write_out("bguard 2.1.0\n") ?? { return 2 }
             return 0
         }
-        if a.len() == 1 && a[0] == "--help" {
-            std.sys.Stdio.eprintln("bguard hook --provider claude [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl]\nbguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]\nbguard explain [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]\nbguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]\nbguard test-policy [FILE] [--policy-dir DIR] [--json]\nbguard torture-check --all\nbguard --version\nProviders: auto claude codex antigravity muse droid cursor mcp")
+        if is_help_request(a) {
+            std.sys.Stdio.write_out(usage_text()) ?? { return 2 }
             return 0
         }
         let o = options(a) ?? { return emit(deny("usage","invalid arguments"),"auto","check") }
         run(o) ?? { emit(deny("io","operation failed"),o.provider,o.mode) }
     }
+}
+
+test "subcommand help flags are recognized" {
+    assert is_help_request(["--help"])
+    assert is_help_request(["-h"])
+    assert is_help_request(["hook", "--help"])
+    assert is_help_request(["hook", "-h"])
+    assert is_help_request(["check", "--help"])
+    assert is_help_request(["explain", "--help"])
+    assert is_help_request(["replay", "--help"])
+    assert is_help_request(["test-policy", "--help"])
+    assert !is_help_request(["bogus", "--help"])
+    assert !is_help_request(["hook", "--provider", "claude"])
 }
