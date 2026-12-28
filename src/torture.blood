@@ -169,6 +169,11 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     let homes = home_cases(dir.path()) ?? false
     let programs = executable_cases(dir.path())
     let variables = variable_cases(dir.path())
+    let keys = approved_keys(dir.path()) ?? false
+    let rejected = rejected_keys(dir.path()) ?? false
+    let linked = linked_keys(std.path.join(dir.path(),"link-tests")) ?? false
+    let layers = layered_cases(dir.path()) ?? false
+    let cli = layered_cli(dir.path()) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
@@ -177,12 +182,14 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
         "policy directory","tool and path selectors","marker files","environment predicates","denial codes","Claude hook exit and JSON",
         "dispatch allow","dispatch block","dispatch forwarding","dispatch errors","dispatch diagnostics",
         "13 reported commands","home paths and links","qualified executables","script files","safe variables",
-        "literal loops","output substitutions","read-only gh api"]
+        "literal loops","output substitutions","read-only gh api",
+        "scoped key arguments","secret isolation","secret symlinks and hardlinks","invalid exemptions",
+        "layered policy validation","repeatable policy CLI"]
     let results = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,unknown(),fs.1,fs.2,mutations(),harmless(),parity(),
         passthrough(),forge_verbs(),routine_commands()?,trusted_extensions(),program_options(),
         modules,paths,markers,env_conditions() ?? false,code_cases() ?? false,direct_cases() ?? false,
         clean,blocked_calls,forwarded,errors,diagnostics,reported,homes,programs,script_cases(),variables,
-        loop_cases(),output_cases(),api_cases()]
+        loop_cases(),output_cases(),api_cases(),keys,rejected,linked,invalid_exemptions(),layers,cli]
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

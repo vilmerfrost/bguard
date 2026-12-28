@@ -23,6 +23,29 @@ fn strings(value: toml.Value) -> Vec<str> fails { Invalid } {
     result
 }
 
+// A glob needs a path and some literal scope. Reject normalized variants
+// of catch-alls such as "./**/*" and "/**" as well.
+fn scoped_glob(pattern: str) -> bool {
+    if !pattern.contains("/") || pattern.contains("..") || pattern.contains("\\") ||
+        pattern.ends_with("/") || (pattern.starts_with("~") && !pattern.starts_with("~/")) { return false }
+    for part in pattern.split("/") {
+        let literal = part.replace("*","").replace("?","")
+        if !one(literal,["",".","~"]) { return true }
+    }
+    false
+}
+
+fn validate_exemption(r: Rule) fails { Invalid } {
+    if r.allow_secret_globs.is_empty() { return }
+    if r.action != "allow" || (r.exec == "" && r.cmd == "") { fail Invalid {} }
+    for target in [r.exec.clone(),r.cmd.clone()] {
+        if target != "" && restricted_reader(base_name(target)) { fail Invalid {} }
+    }
+    for pattern in r.allow_secret_globs {
+        if !scoped_glob(pattern) { fail Invalid {} }
+    }
+}
+
 fn rule(value: toml.Value) -> Rule fails { Invalid } {
     let .Table { entries } = value else { fail Invalid {} }
     let r = Rule {}
@@ -34,6 +57,9 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
         } else if k == "match_path_glob" || k == "match_path_globs" {
             if !r.globs.is_empty() { fail Invalid {} }
             r.globs = if k == "match_path_glob" { [scalar(entry.value)?] } else { strings(entry.value)? }
+        } else if k == "allow_secret_glob" || k == "allow_secret_globs" {
+            if !r.allow_secret_globs.is_empty() { fail Invalid {} }
+            r.allow_secret_globs = if k == "allow_secret_glob" { [scalar(entry.value)?] } else { strings(entry.value)? }
         } else if k == "deny_if_env_equals" {
             r.deny_if_env_equals = env_pair(entry.value)?
         } else {
@@ -43,6 +69,11 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             else if k == "reason" { r.reason = move v }
             else if k == "deny_code" { r.deny_code = move v }
             else if k == "match_cmd" { r.cmd = move v }
+            else if k == "match_exec" {
+                if v.contains("\\") || v.split("/").contains("..") || v.ends_with("/") || v == "." || v.ends_with("/.") ||
+                    (v.starts_with("~") && !v.starts_with("~/")) { fail Invalid {} }
+                r.exec = move v
+            }
             else if k == "match_arg" { r.arg = move v }
             else if k == "require_file" { r.require_file = move v }
             else if k == "deny_if_file_exists" { r.deny_if_file_exists = move v }
@@ -51,6 +82,7 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
         }
     }
     if r.id == "" || !one(r.action, ["allow","deny","defer"]) { fail Invalid {} }
+    validate_exemption(r)?
     if r.action != "allow" && r.deny_code == "" { r.deny_code = r.id.clone() }
     r
 }
@@ -149,12 +181,17 @@ fn load_policy(path: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
     policy_text(s)?
 }
 
-fn load_policies(path: str, dir: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
-    if dir == "" { return load_policy(path)? }
+fn load_policies(path: str, dirs: Vec<str>) -> Policy needs { std.sys.Fs } fails { Invalid } {
+    if dirs.is_empty() { return load_policy(path)? }
     let p = if path == "" { Policy {} } else { load_policy(path)? }
     let ids = Set.new<str>()
     for r in p.rules { ids.insert(r.id.clone()) }
     for r in p.escalations { ids.insert(r.name.clone()) }
+    for dir in dirs { append_directory(mut p,mut ids,dir)? }
+    p
+}
+
+fn append_directory(mut p: Policy, mut ids: Set<str>, dir: str) needs { std.sys.Fs } fails { Invalid } {
     let st = std.sys.Fs.stat(dir) ?? { fail Invalid {} }
     if !(st.kind is .Dir) { fail Invalid {} }
     let root = std.sys.Fs.resolve(dir) ?? { fail Invalid {} }
@@ -174,5 +211,4 @@ fn load_policies(path: str, dir: str) -> Policy needs { std.sys.Fs } fails { Inv
         let s = std.text.from_utf8(file.bytes) ?? { fail Invalid {} }
         append_policy(mut p,mut ids,s)?
     }
-    p
 }

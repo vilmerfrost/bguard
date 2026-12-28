@@ -1,0 +1,281 @@
+namespace bguard
+
+fn approval_policy() -> Policy fails { Invalid } {
+    policy_text(r#"[[rules]]
+id = "approve"
+action = "allow"
+match_exec = "infra/test/approve.sh"
+match_tools = ["Bash"]
+allow_secret_globs = ["keys/app-login.key", "~/.config/tool/keys/*.key"]
+[[rules]]
+id = "home"
+action = "allow"
+match_exec = "~/.config/app/bin/approve"
+allow_secret_glob = "keys/app-login.key"
+"#)?
+}
+
+fn approval(root: str, cmd: str, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+    evaluate(ToolEvent { command: cmd.clone(), cwd: root.clone(), tool_name: "Bash" },p)
+}
+
+fn approved_keys(dir: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(dir)?
+    let p = approval_policy()?
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME","$root/home")
+        for program in ["./infra/test/approve.sh","infra/test/approve.sh","$root/infra/test/approve.sh"] {
+            for arg in ["keys/app-login.key","--key=keys/app-login.key","./keys/app-login.key",
+                "$root/keys/app-login.key","~/.config/tool/keys/login.key","--key=~/.config/tool/keys/login.key"] {
+                let v = approval(root,"$program $arg",p)
+                if v.action != "allow" || v.rule != "approve" { return false }
+            }
+        }
+        for program in ["~/.config/app/bin/approve","$root/home/.config/app/bin/approve"] {
+            let v = approval(root,"$program keys/app-login.key",p)
+            if v.action != "allow" || v.rule != "home" { return false }
+        }
+        true
+    }
+}
+
+fn rejected_keys(root: str) -> bool needs { std.sys.Fs } fails { Invalid } {
+    let p = approval_policy()?
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME","$root/home")
+        let cmd = "./infra/test/approve.sh"
+        let key = "keys/app-login.key"
+        for arg in [".env","~/.ssh/id_ed25519","client.pem","keys/other.key","$key .env","--key=@$key",
+            "@$key","--key=$key:other","prefix:$key","-k$key","key=$key","--key=../$key",
+            "--key=$key=more.key","--key=~/.config/tool/keys/nested/data.key","< $key","> $key"] {
+            if approval(root,"$cmd $arg",p).deny_code != "secret" { return false }
+        }
+        for program in ["cat","head","base64","curl","./evil/approve.sh","$cmd $key && cat"] {
+            if approval(root,"$program $key",p).deny_code != "secret" { return false }
+        }
+        for other in ["/tmp/approve.sh $key","FOO=$key $cmd","sudo -u $key $cmd","./keys/app-login.key $key",
+            "$cmd --key=~other/key.key","$cmd $key && ./evil/approve.sh $key"] {
+            if approval(root,other,p).action != "deny" { return false }
+        }
+        for tool in ["Read","Edit","Write","Glob"] {
+            let event = ToolEvent { tool_name: tool.clone(), file_path: key.clone(), cwd: root.clone() }
+            if evaluate(event,p).deny_code != "secret" { return false }
+        }
+        true
+    }
+}
+
+fn linked_keys(root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    let p = approval_policy()?
+    let cmd = "./infra/test/approve.sh keys/app-login.key"
+    let path = "$root/keys/app-login.key"
+    std.sys.Fs.make_dir_all("$root/keys")?
+    std.sys.Fs.make_dir_all("$root/.ssh")?
+    std.sys.write_text(path,"fixture")?
+    if approval(root,cmd,p).rule != "approve" { return false }
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.symlink("missing.key",path)?
+    if approval(root,cmd,p).deny_code != "secret" { return false }
+    std.sys.Fs.remove(path)?
+    for name in [".env",".ssh/id_ed25519"] {
+        std.sys.write_text("$root/$name","fixture")?
+        std.sys.Fs.symlink("../$name",path)?
+        if approval(root,cmd,p).deny_code != "secret" { return false }
+        std.sys.Fs.remove(path)?
+    }
+    std.sys.Fs.link_os(std.path.OsPath.from_str("$root/.env"),std.path.OsPath.from_str(path))?
+    if approval(root,cmd,p).deny_code != "secret" { return false }
+    std.sys.Fs.remove_tree("$root/keys")?
+    std.sys.Fs.make_dir_all("$root/outside")?
+    std.sys.write_text("$root/outside/app-login.key","fixture")?
+    std.sys.Fs.symlink("outside","$root/keys")?
+    if approval(root,cmd,p).deny_code != "secret" { return false }
+    let both = policy_text("[[rules]]\nid='ok'\naction='allow'\nmatch_exec='infra/test/approve.sh'\nallow_secret_globs=['keys/*.key','outside/*.key']")?
+    if approval(root,cmd,both).action != "allow" { return false }
+    std.sys.Fs.link_os(std.path.OsPath.from_str("$root/outside/app-login.key"),std.path.OsPath.from_str("$root/alias"))?
+    approval(root,cmd,both).deny_code == "secret"
+}
+
+fn invalid_exemptions() -> bool {
+    let rule = "[[rules]]\nid='bad'\n"
+    let allow = "$rule\naction='allow'\n"
+    let key = "allow_secret_glob='keys/login.key'"
+    for program in ["rm","chmod","rmdir","unlink","chown","dd","mkfs","shred","sh","bash","zsh","dash","ksh",
+        "eval","sudo","env","timeout","nohup","nice","command","exec","xargs","builtin","cat","head","tail",
+        "less","more","grep","rg","base64","xxd","od","strings","cp","mv","tar","zip","curl","wget","python",
+        "python3","perl","ruby","node","git","gh","echo","printf","sed","awk","diff","CAT"] {
+        for selector in ["match_cmd='$program'","match_exec='bin/$program'"] {
+            if !(try policy_text("$allow$selector\n$key")).is_err() { return false }
+        }
+    }
+    for bad in ["$allow$key","$rule\naction='deny'\nmatch_cmd='app'\n$key","$rule\naction='defer'\nmatch_cmd='app'\n$key",
+        "$allow\nmatch_cmd='app'\n$key\nallow_secret_globs=['keys/*.key']","$allow\nmatch_cmd='app'\nallow_secret_globs=[]",
+        "$allow\nmatch_cmd='app'\nallow_secret_globs=['keys/*.key','*/*']"] {
+        if !(try policy_text(bad)).is_err() { return false }
+    }
+    for pattern in ["*.key","*/*","**/*","/**","/**/*","./*","keys/../*","keys/\\x","keys/**/../x"] {
+        if !(try policy_text("$allow\nmatch_cmd='app'\nallow_secret_glob='$pattern'")).is_err() { return false }
+    }
+    for path in ["",".","bin/cat/.","../app","bin/../app","bin\\app"] {
+        if !(try policy_text("$allow\nmatch_exec='$path'")).is_err() { return false }
+    }
+    (try policy_text("$allow\nmatch_exec=\"bin/\\u0000app\"")).is_err() &&
+        (try policy_text("$allow\nmatch_cmd='app'\nallow_secret_glob=\"keys/\\u0000app\"")).is_err()
+}
+
+fn layered_cases(root: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let global = "$root/global.d"
+    let local = "$root/repo.d"
+    let dirs: Vec<str> = [global.clone(),local.clone()]
+    std.sys.Fs.make_dir_all(global)?
+    std.sys.write_text("$global/90-global.toml","[[rules]]\nid='global'\naction='deny'")?
+    if !(try load_policies("",dirs)).is_err() { return false }
+    std.sys.write_text(local,"fixture")?
+    if !(try load_policies("",dirs)).is_err() { return false }
+    std.sys.Fs.remove(local)?
+    std.sys.Fs.make_dir_all(local)?
+    let file = "$local/10-repo.toml"
+    std.sys.write_text(file,"[[rules]]\nid='repo'\naction='deny'")?
+    let p = load_policies("",dirs)?
+    if p.rules.len() != 2 || p.rules[0].id != "global" || p.rules[1].id != "repo" { return false }
+    for bad in ["[[rules]","[[rules]]\nid='global'\naction='deny'","[[escalate]]\nname='global'\nalways=true"] {
+        std.sys.write_text(file,bad)?
+        if !(try load_policies("",dirs)).is_err() { return false }
+    }
+    true
+}
+
+test "scoped approval accepts exact executable and key spellings" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("approved")?
+        let ok = approved_keys(dir.path()) ?? false
+        std.r#test.TempDir.close(move dir)?
+        assert ok
+    }
+}
+
+test "scoped approval never extends to other argument channels" {
+    provide { std.sys.Host } { assert rejected_keys(std.sys.Fs.resolve(".")?)? }
+}
+
+test "scoped approval checks both link names and link counts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("links")?
+        let ok = linked_keys(dir.path()) ?? false
+        std.r#test.TempDir.close(move dir)?
+        assert ok
+    }
+}
+
+test "scoped approval requires a trusted command and a path" { assert invalid_exemptions() }
+
+test "scoped approval supports segment and recursive patterns" {
+    assert secret_glob("keys/**/*.key","keys/app.key")
+    assert secret_glob("keys/**/*.key","keys/team/app.key")
+    assert !secret_glob("keys/*.key","keys/team/app.key")
+    assert !secret_glob("keys/*.key","other/app.key")
+    assert !secret_glob("keys/*.key","keys/app.pem")
+}
+
+test "scoped approval requires every selector and an active predicate" {
+    provide { std.sys.Host } {
+        let p = policy_text("[[rules]]\nid='tool'\naction='allow'\nmatch_cmd='tool'\nmatch_tools=['Bash']\nmatch_arg='login'\nallow_secret_glob='keys/*.key'\ndeny_if_file_exists='package.blood'")?
+        let cmd = "tool login keys/a.key"
+        assert approval(".",cmd,p).action == "allow"
+        assert approval(".","tool other keys/a.key",p).deny_code == "secret"
+        assert evaluate(ToolEvent { command: cmd.clone() },p).deny_code == "secret"
+        p.rules[0].deny_if_file_exists = "missing-marker"
+        assert approval(".",cmd,p).deny_code == "secret"
+    }
+}
+
+test "scoped approval respects exec deny and defer and the event root" {
+    provide { std.sys.Host } {
+        for kind in ["deny","defer"] {
+            let p = policy_text("[[rules]]\nid='exec'\naction='$kind'\nmatch_exec='infra/test/approve.sh'")?
+            assert approval(".","./infra/test/approve.sh",p).action == kind
+            assert approval(".","./evil/approve.sh",p).action == "allow"
+        }
+        assert approval(".","cd src && ./infra/test/approve.sh keys/app-login.key",approval_policy()?).action == "deny"
+    }
+}
+
+test "repeated policy directories preserve order and share IDs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("layers")?
+        let ok = layered_cases(dir.path()) ?? false
+        std.r#test.TempDir.close(move dir)?
+        assert ok
+    }
+}
+
+test "repeated policy directories work in all policy modes" {
+    for mode in ["hook","check","dispatch","explain","replay","test-policy"] {
+        let args: Vec<str> = [mode.clone(),"--policy-dir","global","--policy-dir","repo"]
+        if mode == "hook" || mode == "dispatch" { args.push("--provider"); args.push("claude") }
+        if mode == "explain" { args.push("--cmd"); args.push("ls") }
+        if mode == "replay" { args.push("--log"); args.push("events") }
+        let o = options(args)?
+        assert o.policy_dirs.len() == 2
+        assert o.policy_dirs[0] == "global"
+        assert o.policy_dirs[1] == "repo"
+    }
+    assert (try options(["check","--policy","a","--policy","b"])).is_err()
+}
+
+fn layered_cli(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let a = "$root/global-cli"
+    let b = "$root/local-cli"
+    let log = "$root/events.jsonl"
+    let raw = r#"{"tool_name":"Bash","tool_input":{"command":"project-tool verify"},"expected":"allow"}"#
+    std.sys.write_text(log,"$raw\n")?
+    std.sys.Fs.make_dir_all(a)?
+    std.sys.write_text("$a/90.toml","[[tests]]\ncmd='project-tool verify'\nexpect='allow'\nexpect_rule='project'")?
+    let hook_args: Vec<str> = ["hook","--provider","claude","--policy-dir",a.clone(),"--policy-dir",b.clone()]
+    let missing = cli_fixture(hook_args,raw,"")?
+    if !successful(missing) || !missing.stdout.contains("policy - missing or invalid policy") { return false }
+    std.sys.Fs.make_dir_all(b)?
+    let rule = "[[rules]]\nid='project'\nmatch_cmd='project-tool'\nmatch_arg='verify'\naction='allow'"
+    std.sys.write_text("$b/10.toml",rule)?
+    for mode in ["hook","dispatch","check","test-policy","explain","replay"] {
+        let args: Vec<str> = [mode.clone(),"--policy-dir",a.clone(),"--policy-dir",b.clone()]
+        let expected = "{}\n"
+        if mode == "explain" {
+            args.push("--cmd"); args.push("project-tool verify")
+            expected = "allow [project]"
+        } else if mode == "test-policy" || mode == "replay" {
+            if mode == "replay" { args.push("--log"); args.push(log.clone()) }
+            expected = "total=1 allow=1"
+        } else { args.push("--provider"); args.push("claude") }
+        let output = cli_fixture(args,raw,"")?
+        if !successful(output) || !output.stdout.starts_with(expected) { return false }
+    }
+    std.sys.write_text("$a/90.toml",rule)?
+    let duplicate = cli_fixture(hook_args,raw,"")?
+    successful(duplicate) && duplicate.stdout.contains("policy - missing or invalid policy")
+}
+
+test "scoped approval checks absolute globs, byte limits and the executable itself" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve(".")?
+        let p = approval_policy()?
+        p.rules[0].allow_secret_globs = ["$root/keys/*.key"]
+        assert approval(root,"infra/test/approve.sh keys/app.key",p).rule == "approve"
+        assert approval(root,"infra/test/approve.sh /other/keys/app.key",p).deny_code == "secret"
+        let long = std.text.repeat("x",4097)
+        assert approval(root,"infra/test/approve.sh keys/$long.key",p).deny_code == "secret"
+        p.rules[0].exec = "keys/app.key"
+        assert approval(root,"./keys/app.key keys/app.key",p).deny_code == "secret"
+    }
+}
+
+test "scoped approval preserves unrelated and matching path selectors" {
+    provide { std.sys.Host } {
+        let p = approval_policy()?
+        let cmd = "infra/test/approve.sh keys/app-login.key"
+        p.rules.push(Rule { id: "records", action: "deny", globs: ["*.csv"] })
+        assert approval(".",cmd,p).rule == "approve"
+        p.rules.push(Rule { id: "key", action: "deny", globs: ["keys/*.KEY"] })
+        assert approval(".",cmd,p).rule == "key"
+    }
+}

@@ -1,4 +1,4 @@
-# bguard v2.2.1
+# bguard v2.2.2
 
 [[rules]]
 id = "review-publish"
@@ -19,6 +19,45 @@ id = "project-verify"
 match_cmd = "project-tool"
 match_arg = "verify"
 action = "allow"
+
+# Only this trusted executable may receive these paths as command arguments.
+# For one path, use allow_secret_glob = "keys/app-login.key" instead.
+[[rules]]
+id = "app-login"
+action = "allow"
+match_tool = "Bash"
+match_exec = "infra/test/approve.sh"
+allow_secret_globs = ["keys/app-login.key", "~/.config/tool/keys/login.key"]
+
+[[tests]]
+tool = "Bash"
+cmd = "./infra/test/approve.sh keys/app-login.key"
+expect = "allow"
+expect_rule = "app-login"
+
+[[tests]]
+tool = "Bash"
+cmd = "infra/test/approve.sh --key=keys/app-login.key"
+expect = "allow"
+expect_rule = "app-login"
+
+[[tests]]
+tool = "Bash"
+cmd = "./infra/test/approve.sh keys/app-login.key .env"
+expect = "deny"
+expect_rule = "secret"
+
+[[tests]]
+tool = "Bash"
+cmd = "./evil/approve.sh keys/app-login.key"
+expect = "deny"
+expect_rule = "secret"
+
+[[tests]]
+tool = "Read"
+file = "keys/app-login.key"
+expect = "deny"
+expect_rule = "secret"
 
 # Match any listed tool and any listed path. Denials beat deferrals.
 [[rules]]

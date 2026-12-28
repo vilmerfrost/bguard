@@ -1,0 +1,116 @@
+namespace bguard
+
+fn restricted_reader(program: str) -> bool {
+    let name = lower_ascii(program)
+    governed(name) || one(name,["cat","head","tail","less","more","grep","base64","xxd","od","strings",
+        "cp","mv","tar","zip","curl","wget","python","python3","perl","ruby","node","echo","printf",
+        "sed","awk","diff","wc","uniq","cut","file"])
+}
+
+fn inside(root: str, absolute: str) -> bool {
+    absolute.starts_with("/") && (root == "/" || absolute.starts_with("$root/"))
+}
+
+// Match the configured spelling relative to the event, even after a shell cd.
+// A PATH lookup is distinct from an explicit path to a local program.
+fn exec_matches(selector: str, e: ToolEvent, c: Command) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if c.argv.is_empty() { return false }
+    let program = c.argv[0]
+    if !program.contains("/") { return program == selector }
+    let cwd = std.sys.Fs.resolve(e.cwd) ?? { return false }
+    let root = directory_path(cwd,c.directory) ?? { return false }
+    let wanted = marker_path(selector,cwd) ?? { return false }
+    std.path.normalize(wanted) == std.path.normalize(std.path.join(root,program))
+}
+
+// This must match only the supplied pattern. A bsafe denial on its own
+// says nothing about whether an exemption pattern matches the secret.
+fn secret_glob(pattern: str, path: str) -> bool {
+    let parts = std.path.normalize(pattern).split("/")
+    let names = path.split("/")
+    let i: u64 = 0
+    let j: u64 = 0
+    let retry: u64 = 0
+    let start: u64 = 0
+    while j < names.len() {
+        if i < parts.len() && parts[i] == "**" {
+            i += 1
+            retry = i
+            start = j
+        } else if i < parts.len() && text_glob(parts[i],names[j]) {
+            i += 1
+            j += 1
+        } else if retry > 0 {
+            start += 1
+            j = start
+            i = retry
+        } else { return false }
+    }
+    while i < parts.len() && parts[i] == "**" { i += 1 }
+    i == parts.len()
+}
+
+fn secret_matches(patterns: Vec<str>, root: str, path: str) -> bool needs { std.sys.Env } {
+    for pattern in patterns {
+        if pattern.starts_with("/") {
+            if secret_glob(pattern,path) { return true }
+        } else if pattern.starts_with("~/") {
+            let home = std.sys.Env.var("HOME") ?? { continue }
+            if home.starts_with("/") && inside(home,path) &&
+                secret_glob(pattern,std.path.join("~",std.path.relative(home,path))) { return true }
+        } else if inside(root,path) && secret_glob(pattern,std.path.relative(root,path)) { return true }
+    }
+    false
+}
+
+// A missing suffix is allowed like inspect_path. Every existing link must
+// have a real target. Check the entire destination, including missing tails.
+fn secret_path(patterns: Vec<str>, root: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if value == "" || value.starts_with("-") || value.starts_with("@") ||
+        value.contains("=") || value.contains("..") ||
+        (value.starts_with("~") && !value.starts_with("~/")) { return false }
+    let absolute = marker_path(value,root) ?? { return false }
+    if absolute.len() > 4096 || absolute.contains("\\") || absolute.split("/").contains("..") { return false }
+    let path = std.path.normalize(absolute)
+    if !secret_matches(patterns,root,path) { return false }
+    let prefix = "/"
+    for part in path.split("/") {
+        if part == "" { continue }
+        prefix = std.path.join(prefix,part)
+        let st = try { std.sys.Fs.stat(prefix)? } catch {
+            std.sys.IoError { kind, .. } => return kind is .NotFound
+        }
+        if st.kind is .Symlink {
+            let resolved = std.sys.Fs.resolve(prefix) ?? { return false }
+            let target = std.sys.Fs.stat(resolved) ?? { return false }
+            if target.kind is .File && target.nlink > 1 { return false }
+            let real = std.sys.Fs.resolve(path) ?? { return false }
+            if !secret_matches(patterns,root,real) { return false }
+        }
+        if st.kind is .File && st.nlink > 1 { return false }
+    }
+    true
+}
+
+fn exempt_argument(p: Policy, e: ToolEvent, c: Command, root: str, word: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if word.len() > 4096 || word.contains(":") || word.contains("\\") ||
+        std.text.find_byte_in(word,0,word.len(),0) < word.len() { return false }
+    let value = word.clone()
+    if word.starts_with("--") {
+        let eq = word.find("=") ?? { return false }
+        if eq <= 2 || !ident_byte(word.byte(2),true) { return false }
+        for i in 3..eq { if !ident_byte(word.byte(i),false) && word.byte(i) != '-' { return false } }
+        value = word[eq + 1..].clone()
+    }
+    for r in p.rules {
+        if r.action != "allow" || r.allow_secret_globs.is_empty() || !matches(r,e,c,"") ||
+            !(triggered(r,root) ?? false) { continue }
+        let program = c.argv[0]
+        if program.contains("/") {
+            let real = std.sys.Fs.resolve(std.path.join(root,program)) ?? { return false }
+            if restricted_reader(base_name(real)) { return false }
+        }
+        if secret_path(r.allow_secret_globs,root,value) { return true }
+    }
+    false
+}

@@ -3,7 +3,7 @@ namespace bguard
 fn directory_cases(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
     let dir = std.path.join(root,"rules")
     let base = std.path.join(root,"base.toml")
-    if !(try load_policies("",dir)).is_err() { return false }
+    if !(try load_policies("",[dir.clone()])).is_err() { return false }
     std.sys.Fs.make_dir_all(dir)?
     let a = std.path.join(dir,"10-first.toml")
     let b = std.path.join(dir,"20-second.toml")
@@ -12,15 +12,15 @@ fn directory_cases(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.write_text(b,"[[rules]]\nid='second'\naction='deny'")?
     std.sys.write_text(a,"[[rules]]\nid='first'\naction='deny'")?
     std.sys.write_text(std.path.join(dir,"ignore.txt"),"invalid")?
-    let p = load_policies(base,dir)?
+    let p = load_policies(base,[dir.clone()])?
     if p.rules.len() != 3 || p.rules[0].id != "base" || p.rules[1].id != "first" || p.rules[2].id != "second" { return false }
     std.sys.write_text(c,"[[rules]]\nid='base'\naction='allow'")?
-    if !(try load_policies(base,dir)).is_err() { return false }
+    if !(try load_policies(base,[dir.clone()])).is_err() { return false }
     std.sys.write_text(c,"[[rules]")?
-    if !(try load_policies("",dir)).is_err() { return false }
+    if !(try load_policies("",[dir.clone()])).is_err() { return false }
     std.sys.Fs.remove(c)?
     std.sys.Fs.symlink("../base.toml",c)?
-    (try load_policies("",dir)).is_err()
+    (try load_policies("",[dir.clone()])).is_err()
 }
 
 fn path_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
@@ -191,7 +191,7 @@ test "direct hook blocks bad policies, audit failures, malformed events and defe
             provide { std.sys.Stdio.Capture } {
                 let input = if which == "event" { "{" } else { "{\"command\":\"ls\"}" }
                 if which == "audit" { o.audit = dir.join("invalid.txt")? }
-                if which == "policy" { o.policy_dir = dir.join("missing")? }
+                if which == "policy" { o.policy_dirs = [dir.join("missing")?] }
                 std.sys.Stdio.CaptureControl.feed_text(input)
                 assert run(o)? == 0
                 let raw = std.sys.Stdio.CaptureControl.stdout_text()?
@@ -253,11 +253,11 @@ test "dispatch selects first matching fragment and rejects duplicate names acros
         std.sys.write_text(base,"[[escalate]]\nname='base'\nmatch_tools=['Edit']")?
         std.sys.write_text(tmp.join("policies/z.toml")?,"[[escalate]]\nname='last'\nalways=true")?
         std.sys.write_text(tmp.join("policies/a.toml")?,first)?
-        let p = load_policies(base,dir)?
+        let p = load_policies(base,[dir.clone()])?
         assert route(ToolEvent { command: "ls" },p).escalate_rule == "first"
         assert route(ToolEvent { file_path: "notes", tool_name: "Edit" },p).escalate_rule == "base"
         std.sys.write_text(base,first)?
-        assert (try load_policies(base,dir)).is_err()
+        assert (try load_policies(base,[dir.clone()])).is_err()
     }
 }
 

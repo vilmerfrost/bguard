@@ -2,6 +2,7 @@ namespace bguard
 
 pub struct Rule {
     id: str = "", action: str = "", reason: str = "", deny_code: str = "",
+    exec: str = "", allow_secret_globs: Vec<str> = [],
     cmd: str = "", arg: str = "", tools: Vec<str> = [], globs: Vec<str> = [],
     require_file: str = "", deny_if_file_exists: str = "", require_env: str = "",
     deny_if_env_equals: Vec<str> = [],
@@ -111,7 +112,7 @@ fn risky_push(a: Vec<str>, verb: u64) -> bool {
 fn extends_command(p: Policy, e: ToolEvent, c: Command, verb: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
     let name = base_name(c.argv[0])
     for r in p.rules {
-        if r.action != "allow" || r.cmd != name { continue }
+        if r.action != "allow" || (r.cmd != name && (r.exec == "" || verb != 0)) { continue }
         if r.arg == "" {
             if verb != 0 { continue }
         } else {
@@ -317,9 +318,11 @@ fn governed(name: str) -> bool {
 fn safe_program(root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !safe_path(root,path) { return false }
     if !path.contains("/") || system_bin(path) { return true }
-    if path.starts_with("/") {
+    if inside(root,path) {
+        if !safe_path(root,std.path.relative(root,path)) { return false }
+    } else if path.starts_with("/") {
         let home = std.sys.Env.var("HOME") ?? { return false }
-        if !home.starts_with("/") || !safe_path(home,std.path.relative(home,path)) { return false }
+        if !home.starts_with("/") || !(std.path.parent(path) ?? "").ends_with("/bin") || !safe_path(home,std.path.relative(home,path)) { return false }
     }
     let resolved = std.sys.Fs.resolve(std.path.join(root,path)) ?? { return false }
     let name = lower_ascii(base_name(resolved))
@@ -348,8 +351,17 @@ fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sy
     if destructive_program(name) { return deny("destructive","removal or permission change") }
     if name == "cd" && (a.len() != 2 || !safe_path(root,a[1])) { return deny("cwd","unsafe shell directory") }
     if !safe_program(root,a[0]) { return deny("secret","unsafe executable") }
-    for w in a {
-        if !safe_argument(root,w) { return deny("secret","unsafe argument or link") }
+    if c.needs_exec {
+        let selected = for r in p.rules {
+            if r.exec != "" && matches(r,e,c,"") && (triggered(r,cwd) ?? false) { break true }
+        } else { false }
+        if !selected { return deny("syntax","unapproved absolute executable") }
+    }
+    for i in 0..a.len() {
+        let w = a[i]
+        if !safe_argument(root,w) && (i == 0 || !exempt_argument(p,e,c,root,w)) {
+            return deny("secret","unsafe argument or link")
+        }
         if external_option(name,w) { return deny("dynamic","external program option") }
     }
     // The parser rejects substitution in command positions and redirects.
@@ -382,7 +394,10 @@ fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sy
 fn glob_matches(pattern: str, path: str) -> bool {
     if path == "" { return false }
     let p = bsafe.fence.FencePolicy { extra_deny_globs: [pattern.clone()] }
-    !(bsafe.fence.check_path(p,path) is .Allow)
+    // The pinned bsafe checks extra globs first. A built-in secret denial
+    // must not count as a hit on an unrelated selector after an exemption.
+    let .Deny { reason } = bsafe.fence.check_path(p,path) else { return false }
+    reason == "matches an extra deny pattern"
 }
 
 // A condition describes a reason to apply the action. Multiple conditions
@@ -405,9 +420,10 @@ fn triggered(r: Rule, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } fails 
     r.require_file == "" && r.deny_if_file_exists == "" && r.require_env == "" && r.deny_if_env_equals.is_empty()
 }
 
-fn matches(r: Rule, e: ToolEvent, c: Command, resolved: str) -> bool {
+fn matches(r: Rule, e: ToolEvent, c: Command, resolved: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !r.tools.is_empty() && !r.tools.contains(e.tool_name) { return false }
     if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) { return false }
+    if r.exec != "" && !exec_matches(r.exec,e,c) { return false }
     if r.arg != "" {
         if c.argv.len() < 2 { return false }
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
@@ -466,8 +482,9 @@ pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.
     let cmds = Vec.new<Command>()
     if e.command != "" {
         cmds = try {
-            if e.command.contains("~") || e.command.contains("$$") {
-                let vars = ShellVars { home: std.sys.Env.var("HOME") ?? "", tmp: std.sys.Env.var("TMPDIR") ?? "",
+            let scoped = for r in p.rules { if r.exec != "" { break true } } else { false }
+            if scoped || e.command.contains("~") || e.command.contains("$$") {
+                let vars = ShellVars { scoped_exec: scoped, home: std.sys.Env.var("HOME") ?? "", tmp: std.sys.Env.var("TMPDIR") ?? "",
                     pwd: std.sys.Env.var("PWD") ?? "", user: std.sys.Env.var("USER") ?? "" }
                 parse_with_vars(e.command,mut vars)?
             } else { parse_shell(e.command)? }

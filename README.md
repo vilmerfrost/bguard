@@ -1,4 +1,4 @@
-# bguard v2.2.1
+# bguard v2.2.2
 
 A local PreToolUse command and intent firewall for macOS and Linux. The CLI, parsers, rules, fixtures and tests use Blood 0.0.26, with 0% Python. bguard never executes an event.
 
@@ -123,7 +123,7 @@ The JSON parser checks the entire document, including nested metadata, and compa
 
 With neither policy flag the CLI uses `bguard.toml` in its process working directory when present. Otherwise it uses the built-ins. Prefer an explicit, trusted `--policy FILE` outside the agent's writable tree. Missing explicit files, symlinks, invalid TOML, unknown fields, duplicate rule IDs and files larger than 1 MiB fail closed.
 
-Use `--policy-dir DIR` to read top-level `*.toml` files in lexicographic filename order. If you also pass `--policy FILE`, its rules and tests come first, regardless of flag order. A directory alone skips automatic `bguard.toml` discovery. An empty directory adds no rules. `test-policy [FILE] --policy-dir DIR` runs the combined examples. A missing or unreadable directory, a symlink entry (even if internal), an invalid filename encoding, a nonregular TOML file or any invalid fragment blocks loading. Files in the directory use the pinned bsafe reader. The combined policy permits up to 1024 firewall rules, 1024 escalation rules and 1024 tests. Rule IDs and escalation names share a namespace.
+Repeat `--policy-dir DIR` with `hook`, `check`, `dispatch`, `explain`, `replay` or `test-policy`. For example, `bguard hook --provider claude --policy-dir /etc/bguard/global.d --policy-dir /etc/bguard/project.d` reads the global directory first. Each directory adds its top-level `*.toml` files in lexicographic filename order. A bad directory or fragment blocks the whole invocation. Later directories cannot replace earlier rules. If you also pass `--policy FILE`, its rules and tests come first, regardless of flag order. A directory alone skips automatic `bguard.toml` discovery. An empty directory adds no rules. `test-policy [FILE] --policy-dir DIR` runs the combined examples. A missing or unreadable directory, a symlink entry (even if internal), an invalid filename encoding, a nonregular TOML file or any invalid fragment blocks loading. Files in the directory use the pinned bsafe reader. The combined policy permits up to 1024 firewall rules, 1024 escalation rules and 1024 tests. Rule IDs and escalation names share a namespace.
 
 The shell parser handles quoted fragments, escapes, ANSI-C hex and octal, assignments, lists, pipelines, groups, file redirection, descriptor duplication and closing (`2>&1`, `<&0`, `2>&-`), simple heredocs and common wrappers. It recursively parses inline shell code and eval arguments. Shell text is limited to 64 KiB, nesting to 16 and expanded words to 1 MiB in total. Shell functions, general control flow, glob expansion, comments and multiple heredocs remain unsupported.
 
@@ -139,9 +139,28 @@ The defaults in [src/policy.blood](src/policy.blood) recognize common Blood, pyt
 
 The built-ins block untrusted environment changes, parent traversal, unresolved links, unsupported syntax, removal and permission commands such as `rm` and `chmod`, forced or deleting pushes, unrecognized push flags and admin merges. They also block external program options including Git grep's `-O` and `--open-files-in-pager`, Sort's `--compress-program` and ripgrep's `--hostname-bin` and `--pre*`. Some harmless invocations will still be denied.
 
-See [example.toml](example.toml) for runnable rules and cases. Each `[[rules]]` needs a unique `id` and an `action`. Optional selectors are conjunctive. `match_tool` matches the normalized tool name, `match_cmd` the executable basename and `match_arg` one complete argument. `match_path_glob` uses bsafe's case-insensitive segment rules on file paths, command words and redirects. A single star stays in a segment and a double star crosses segments. Omitted selectors match everything. An optional `reason` is returned to the caller. Any hard denial wins. Across all commands a custom deny outranks defer, which outranks allow. Unknown bare executables and unsupported subcommands are denied by default.
+See [example.toml](example.toml) for runnable rules and cases. Each `[[rules]]` needs a unique `id` and an `action`. Optional selectors are conjunctive. `match_tool` matches the normalized tool name, `match_cmd` the executable basename, `match_exec` the executable path and `match_arg` one complete argument. `match_path_glob` uses bsafe's case-insensitive segment rules on file paths, command words and redirects. A built-in secret denial does not count as a selector match. A single star stays in a segment and a double star crosses segments. Omitted selectors match everything. An optional `reason` is returned to the caller. Any hard denial wins. Across all commands a custom deny outranks defer, which outranks allow. Unknown bare executables and unsupported subcommands are denied by default.
 
-To extend the defaults, use a trusted `allow` rule with an exact `match_cmd`. Add `match_arg` to restrict the extension to the first argument of a new executable. For an unsupported Git, gh or package manager verb, `match_arg` is required and must match the verb in position. For `npm run docs`, use `match_cmd = "npm"` and `match_arg = "docs"`. An allow with no command selector cannot extend the defaults. Each command in a chain must pass separately. Hard restrictions still apply to every argument, including in custom commands. Only authorize tools and scripts whose behavior you trust.
+To extend the defaults, use a trusted `allow` rule with an exact `match_cmd`. Add `match_arg` to restrict the extension to the first argument of a new executable. For an unsupported Git, gh or package manager verb, `match_arg` is required and must match the verb in position. For `npm run docs`, use `match_cmd = "npm"` and `match_arg = "docs"`. An allow with no command selector cannot extend the defaults. Each command in a chain must pass separately. Arguments stay fenced unless a scoped exception below applies. Only authorize tools and scripts whose behavior you trust.
+
+### Pass a key path to a trusted command
+
+```toml
+[[rules]]
+id = "app-login"
+action = "allow"
+match_tool = "Bash"
+match_exec = "infra/test/approve.sh"
+allow_secret_globs = ["keys/app-login.key", "~/.config/tool/keys/login.key"]
+```
+
+`match_exec` works with allow, deny and defer. It compares paths case-sensitively. A relative selector starts at the resolved event directory. It matches `./infra/test/approve.sh`, `infra/test/approve.sh` and the corresponding absolute path. Changing into another directory does not move the selector. A home selector such as `~/.config/app/bin/approve` also matches its expanded absolute path. Empty names, directory endings, NUL, backslashes and parent segments are invalid. Keep the executable, its directory and the reported working directory trusted.
+
+Use `allow_secret_glob` for one string or `allow_secret_globs` for an array. An allow rule must name the program with `match_exec` or `match_cmd`. Prefer the path selector because a basename can identify several programs. Governed programs, shells, generic readers, interpreters and transfer tools cannot receive exceptions. The loader rejects bare patterns such as `*.key`, catch-alls such as `*/*` or `/**`, and patterns containing `..`, backslashes or NUL.
+
+Paths are case-sensitive and relative to the command directory, absolute or rooted at `~/`. A star stays in one segment, `?` matches one character and a separate `**` spans segments. Each argument must pass independently. Use a positional path or `--key=keys/app-login.key`. Attached short options, `@file`, colon lists and arguments over 4096 bytes cannot claim the exception. Both the supplied path and any symlink destination must match the same rule. Dangling links and multiply linked files are blocked. As with other path checks, a missing leaf need not exist yet.
+
+The exception never covers the executable, a redirect, wrapper argument, assignment or file tool. In this example, `cat keys/app-login.key`, `./evil/approve.sh keys/app-login.key` and `./infra/test/approve.sh .env` all remain blocked. Other applicable denies and deferrals still win.
 
 ### File tools and conditions
 
@@ -164,11 +183,11 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 49 unit tests and 36 torture checks cover the shell and policy rules, file and link checks, seven provider envelopes and dispatch. The original 28 checks include 188 hostile cases, over 1000 one-byte mutations and 60 everyday commands. The eight additional checks exercise 13 reported commands and paired denial cases for paths, executable names, scripts, variables, loops, substitutions and API requests. Passing these finite tests cannot prove universal coverage.
+Run the commands in [AGENTS.md](AGENTS.md). The 60 unit tests and 42 torture checks cover the shell and policy rules, file and link checks, seven provider envelopes and dispatch. The original 28 checks include 188 hostile cases, over 1000 one-byte mutations and 60 everyday commands. Checks 29–36 exercise 13 reported commands and paired denial cases for paths, executable names, scripts, variables, loops, substitutions and API requests. Checks 37–42 exercise scoped key paths, independent denials, filesystem links, policy validation and directory layering in all six modes. Passing these finite tests cannot prove universal coverage.
 
 ### Example release measurements
 
-For v2.2.1, 50 fresh `dispatch --provider claude --policy example.toml --escalate-cmd /bin/cat` processes measured **1.659 ms median on macOS arm64** and **0.900 ms on Linux x86_64**. A Blood harness timed each process from spawn through exit with a piped Claude Bash event for `git status`. Each run returned exactly `{}` followed by LF, exit 0 and empty stderr.
+For v2.2.2, 50 fresh `dispatch --provider claude --policy example.toml --escalate-cmd /bin/cat` processes measured **1.472 ms median on macOS arm64** and **0.769 ms on Linux x86_64**. A Blood harness timed each process from spawn through exit with a piped Claude Bash event for `git status`. Each run returned exactly `{}` followed by LF, exit 0 and empty stderr.
 
 ### Earlier hook and stream measurements
 

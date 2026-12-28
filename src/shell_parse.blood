@@ -12,6 +12,7 @@ pub struct Command {
     directory: str = "",
     operator: str = "",
     dynamic: bool = false,
+    needs_exec: bool = false,
 }
 
 fn peek(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
@@ -55,6 +56,7 @@ fn separator(c: u8) -> bool {
 
 // Keep the parser deterministic. Only evaluate() reads the hook environment.
 struct ShellVars {
+    scoped_exec: bool = false,
     home: str = "", tmp: str = "", pwd: str = "", user: str = "",
     binding: str = "", value: str = "", remaining: u64 = 1048576,
 }
@@ -213,7 +215,13 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, sources: Vec<Source
     while p < a.len() {
         if c.wrappers.len() + c.depth > 16 { fail Invalid {} }
         let name = base_name(a[p])
-        if !qualified(a[p],sources[p]) { fail Invalid {} }
+        if !qualified(a[p],sources[p]) {
+            // Defer only literal absolute programs to an exact selector in hard().
+            // Never open this route to wrappers or expanded executable names.
+            if !vars.scoped_exec || !(sources[p] is .Literal) || !a[p].starts_with("/") ||
+                a[p].ends_with("/") || a[p].split("/").contains("..") || governed(lower_ascii(name)) { fail Invalid {} }
+            c.needs_exec = true
+        }
         if name == "" || name.contains("\\") || name.contains(" ") || name.contains("\t") || name.contains("\n") { fail Invalid {} }
         if shell_name(name) || name == "eval" {
             let script = ""
