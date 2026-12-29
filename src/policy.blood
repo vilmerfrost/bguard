@@ -15,6 +15,7 @@ pub struct Escalation {
 }
 
 pub struct Policy {
+    loaded: bool = false,
     escalations: Vec<Escalation> = [],
     rules: Vec<Rule> = [],
     cases: Vec<ToolEvent> = [],
@@ -110,20 +111,23 @@ fn governed(name: str) -> bool {
             "sudo","env","timeout","nohup","nice","command","exec","xargs","builtin"])
 }
 
-fn risky_push(a: Vec<str>, verb: u64) -> bool {
+fn risky_push(a: Vec<str>, verb: u64) -> str {
     for i in verb + 1..a.len() {
         let w = a[i]
-        if w.starts_with("+") || w.starts_with(":") { return true }
-        if one(w.split("=")[0],["--force","--force-with-lease","--force-if-includes","--mirror","--prune","--delete"]) { return true }
+        if w.starts_with("+") { return "+refspec" }
+        if w.starts_with(":") { return ":refspec" }
+        let flag = w[..w.find("=") ?? w.len()]
+        if one(flag,["--force","--force-with-lease","--force-if-includes","--mirror","--prune","--delete"]) { return flag.clone() }
         if w.starts_with("-") && !w.starts_with("--") {
             for j in 1..w.len() {
                 let b = w.byte(j)
                 if b == 'o' || b == 'r' { break }
-                if b == 'f' || b == 'd' { return true }
+                if b == 'f' { return "-f" }
+                if b == 'd' { return "-d" }
             }
         }
     }
-    false
+    ""
 }
 
 fn git_command(a: Vec<str>, root: str) -> Verdict needs { std.sys.Fs, std.sys.Env } {
@@ -132,20 +136,23 @@ fn git_command(a: Vec<str>, root: str) -> Verdict needs { std.sys.Fs, std.sys.En
     while i < a.len() {
         let w = a[i]
         if !w.starts_with("-") {
-            if w == "push" && risky_push(a,i) { return deny("git-push","forced or deleting push") }
+            if w == "push" {
+                let token = risky_push(a,i)
+                if token != "" { return deny("git-push","git push $token can overwrite or delete remote history. Integrate upstream changes and push without force or deletion.") }
+            }
             break
         }
         i += 1
         if w.starts_with("-C") {
             let path = w[2..].clone()
             if path == "" && i < a.len() { path = a[i].clone(); i += 1 }
-            dir = directory_path(dir,path) ?? { return deny("secret","unsafe git directory") }
+            dir = directory_path(dir,path) ?? { return deny("secret","Protected git directory. Use a non-sensitive path within the checkout.") }
         } else if one(w,["-c","--config-env","--git-dir","--work-tree","--namespace","--super-prefix","--exec-path"]) && i < a.len() {
             i += 1
         }
     }
     if dir != root {
-        for w in a { if !safe_argument(dir,w) { return deny("secret","unsafe git argument") } }
+        for w in a { if !safe_argument(dir,w) { return deny("secret","Protected git argument. Use a non-sensitive path within the checkout.") } }
     }
     Verdict {}
 }
@@ -157,10 +164,10 @@ fn gh_command(a: Vec<str>) -> Verdict {
         i += 1
     }
     if i < a.len() && one(a[i],["auth","secret","ssh-key","gpg-key"]) {
-        return deny("gh-secret","blocked forge credential operation")
+        return deny("gh-secret","gh ${a[i]} manages credentials. Ask the account owner to complete this step.")
     }
     if a.contains("merge") {
-        for w in a { if w.starts_with("--adm") { return deny("admin-merge","admin merge") } }
+        for w in a { if w.starts_with("--adm") { return deny("admin-merge","gh pr merge --admin overrides protections. Omit --admin and wait for required checks and approval.") } }
     }
     Verdict {}
 }
@@ -196,22 +203,30 @@ fn destructive(name: str, a: Vec<str>, root: str) -> bool needs { std.sys.Fs, st
     false
 }
 
+// Identify the blocked operand without echoing arbitrary paths, assignments or values.
+fn protected_operand(where: str, value: str) -> Verdict {
+    let label = for token in [".env", ".ssh", ".aws", ".netrc", ".npmrc", ".pypirc", ".pfx", ".p12", ".pem", ".key"] {
+        if value.contains(token) { break " ($token)" }
+    } else { "" }
+    deny("secret", "$where$label is fenced or links to a protected file. Use a public example file or a managed reference.")
+}
+
 fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
-    let root = directory_path(cwd,c.directory) ?? { return deny("secret","unsafe shell directory") }
+    let root = directory_path(cwd,c.directory) ?? { return deny("secret","Protected shell directory. Use a non-sensitive path within the checkout.") }
     for w in c.wrapper_args {
-        if !safe_argument(root,w) { return deny("secret","unsafe wrapper argument") }
+        if !safe_argument(root,w) { return protected_operand("Wrapper argument",w) }
     }
     for target in c.redirects {
-        if !safe_argument(root,target) { return deny("secret","unsafe redirection") }
+        if !safe_argument(root,target) { return protected_operand("Redirection",target) }
     }
     for env in c.assignments {
-        if !safe_argument(root,env) { return deny("secret","unsafe assignment") }
+        if !safe_argument(root,env) { return protected_operand("Assignment",env) }
     }
     for i in 0..a.len() {
         let w = a[i]
         if !safe_argument(root,w) && (i == 0 || !exempt_argument(p,e,c,root,w)) {
-            return deny("secret","unsafe argument or link")
+            return protected_operand("Argument ${i + 1}",w)
         }
     }
     if a.is_empty() { return Verdict {} }
@@ -224,7 +239,7 @@ fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sy
     }
     if name == "git" { return git_command(a,root) }
     if name == "gh" { return gh_command(a) }
-    if destructive_program(name) && destructive(name,a,root) { return deny("destructive","catastrophic operation") }
+    if destructive_program(name) && destructive(name,a,root) { return deny("destructive","$name targets protected data or uses a destructive operation. Check the target and use a scoped, reversible change.") }
     Verdict {}
 }
 
@@ -285,7 +300,7 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sy
     let root = try { std.sys.Fs.resolve(e.cwd)? } catch { std.sys.IoError { .. } => return deny("cwd","unresolved working directory") }
     if !(bsafe.fence.check_path(fence(),root) is .Allow) { return deny("cwd","unsafe working directory") }
     let file = marker_path(e.file_path,root) ?? e.file_path.clone()
-    if (e.file_path != "" && !safe_path(root,file)) || (e.pattern != "" && !safe_path(file,e.pattern)) { return deny("secret","unsafe file or link") }
+    if (e.file_path != "" && !safe_path(root,file)) || (e.pattern != "" && !safe_path(file,e.pattern)) { return protected_operand("File or link",e.file_path) }
     for c in cmds {
         let v = hard(c,root,p,e)
         if v.action == "deny" { return v }
@@ -310,7 +325,7 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sy
         if hit {
             let active = triggered(r,root) ?? { return deny("predicate","cannot inspect rule condition") }
             if !active { continue }
-            let v = Verdict { action: r.action.clone(), rule: r.id.clone(), reason: r.reason.clone(), deny_code: r.deny_code.clone() }
+            let v = Verdict { action: r.action.clone(), rule: r.id.clone(), reason: if r.reason != "" { r.reason.clone() } else if r.action == "allow" { "Allowed by policy rule ${r.id}" } else { "Restricted by policy rule ${r.id}. Ask the policy owner for the permitted workflow." }, deny_code: r.deny_code.clone() }
             if v.action == "deny" { return v }
             if !selected || (best.action == "allow" && v.action == "defer") { best = move v; selected = true }
         }
@@ -327,7 +342,7 @@ pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.
                     pwd: std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone(), user: std.sys.Env.var("USER") ?? "" }
                 parse_with_vars(e.command,mut vars)?
             }
-        } catch { Invalid {} => return deny("syntax","unresolved shell syntax") }
+        } catch { Invalid {} => return deny("syntax","Unresolved shell syntax. Check quoting and submit one complete command.") }
     } else if e.file_path == "" { return deny("event","empty event") }
     let result = decide(e,p,cmds)
     result.commands = move cmds

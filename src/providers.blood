@@ -145,8 +145,8 @@ fn envelope(raw: str, mut e: ToolEvent, depth: u64) fails { Invalid, std.json.Ba
     let file = pick(m, ["file_path","filePath","path","Path","TargetFile","AbsolutePath","FilePath","notebook_path","notebookPath"])?
     if nested != "" {
         if cmd != "" || file != "" { fail Invalid {} }
-        let body = if nested.starts_with("\"") { string_value(nested)? } else { nested.clone() }
-        envelope(body, mut e, depth + 1)?
+        if nested.starts_with("\"") { envelope(string_value(nested)?, mut e, depth + 1)? }
+        else { envelope(nested, mut e, depth + 1)? }
         return
     }
     if e.tool_name == "Glob" { e.pattern = string_value(pick(m,["pattern"])?)? }

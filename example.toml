@@ -1,4 +1,4 @@
-# bguard v3.0.0 — Zero-Friction Hard-Denylist
+# bguard v3.1.0 — Zero-Friction Hard-Denylist
 # All seven providers allow ordinary commands by default. These local rules add restrictions.
 
 [[rules]]

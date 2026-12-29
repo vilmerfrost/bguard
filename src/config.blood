@@ -139,6 +139,7 @@ fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
 // Parse each document separately. A broken fragment cannot borrow a header or
 // keys from its neighbour. IDs and limits apply to the combined policy.
 fn append_policy(mut p: Policy, mut ids: Set<str>, s: str) fails { Invalid } {
+    p.loaded = true
     if s.len() > 1048576 { fail Invalid {} }
     let doc = try { toml.parse(s)? } catch { _ => fail Invalid {} }
     let .Table { entries } = doc else { fail Invalid {} }

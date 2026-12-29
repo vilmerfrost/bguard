@@ -32,6 +32,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
         if k == "--stream" && o.mode == "check" { o.stream = true; continue }
         if i >= a.len() || (a[i].trim() == "" && !(o.mode == "dispatch" && k == "--escalate-cmd")) { fail Invalid {} }
         let v = a[i]
+        if v.starts_with("--") && k != "--cmd" && k != "--file" { fail Invalid {} }
         i += 1
         if k == "--provider" && one(o.mode, ["check","hook","dispatch","replay"]) && valid_provider(v) { o.provider = v.clone() }
         else if k == "--policy" && o.mode != "test-policy" { o.policy = v.clone() }
@@ -171,6 +172,27 @@ fn tally(mut n: Counts, v: Verdict, expected: str) {
     if expected != "" && routed_action(v) != expected { n.regressions += 1 }
 }
 
+fn replay_record(line: str, provider: str, p: Policy, mut n: Counts) needs { std.sys.Fs, std.sys.Env } {
+    let e = normalize(line,provider) ?? {
+        n.invalid += 1
+        tally(mut n,deny("event","invalid event"),"")
+        return
+    }
+    tally(mut n,evaluate(e,p),e.expected)
+}
+
+fn replay_lines(log: str, provider: str, p: Policy, mut n: Counts) needs { std.sys.Fs, std.sys.Env } {
+    // Borrow one record at a time from the validated log.
+    let at: u64 = 0
+    while at < log.len() {
+        let start = at
+        let end = std.bytes.next_line(log, mut at)
+        let line: view str = log[start..end]
+        if std.text.trim_view(line).is_empty() { continue }
+        replay_record(line,provider,p,mut n)
+    }
+}
+
 fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let n = Counts {}
     let start = std.perf.now_ns()
@@ -182,15 +204,7 @@ fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         }
     } else {
         let log = std.sys.Fs.read_text(o.log)?
-        for line in log.lines() {
-            if line.trim().is_empty() { continue }
-            let e = normalize(line,o.provider) ?? {
-                n.invalid += 1
-                tally(mut n,deny("event","invalid event"),"")
-                continue
-            }
-            tally(mut n,evaluate(e,p),e.expected)
-        }
+        replay_lines(log, o.provider, p, mut n)
     }
     n.elapsed_ns = std.perf.now_ns() - start
     let report = if o.json { std.json.encode(n).replace("\"defer_count\"","\"defer\"") }
@@ -252,8 +266,14 @@ fn run(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std
         let e = ToolEvent { command: o.cmd.clone(), file_path: o.file.clone() }
         set_tool(mut e,tool) ?? { return emit(deny("event","invalid tool name"),"auto","check") }
         let v = route(e,p)
-        let line = if o.json { std.json.encode(v) }
-            else { "${v.action} [${v.rule}] ${v.reason}\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.json.encode(v.commands)}" }
+        let line = if o.json {
+            let encoded = std.json.encode(v)
+            "{\"policy_loaded\":${p.loaded},${encoded[1..]}"
+        } else {
+            let policy_info = if p.loaded { "loaded (${p.rules.len()} rules, ${p.escalations.len()} escalations)" }
+                else { "none (built-in defaults only, pass --policy-dir DIR)" }
+            "${v.action} [${v.rule}] ${v.reason}\npolicy: $policy_info\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.json.encode(v.commands)}"
+        }
         std.sys.Stdio.write_out("$line\n")?
         return if v.action == "allow" { 0 } else { 2 }
     }
@@ -262,19 +282,45 @@ fn run(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std
 
 fn is_help_request(a: Vec<str>) -> bool {
     if a.len() == 1 && (a[0] == "--help" || a[0] == "-h") { return true }
+    if a.len() == 2 && (a[0] == "--help" || a[0] == "-h") {
+        return one(a[1], ["check","hook","dispatch","explain","replay","test-policy","torture-check"])
+    }
     a.len() == 2 && one(a[0], ["check","hook","dispatch","explain","replay","test-policy","torture-check"])
         && (a[1] == "--help" || a[1] == "-h")
 }
 
 fn usage_text() -> str {
-    "bguard hook --provider claude [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl]\nbguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]\nbguard dispatch --provider claude [--policy FILE] [--policy-dir DIR] [--escalate-cmd PATH] [--escalate-arg ARG ...] [--audit LOG.jsonl]\nbguard explain [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]\nbguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]\nbguard test-policy [FILE] [--policy-dir DIR] [--json]\nbguard torture-check --all\nbguard --version\n--policy-dir DIR is repeatable. Directories load in order after the policy file.\nProviders: auto claude codex antigravity muse droid cursor mcp\n"
+    r#"Use this instead of running a command to test whether policy allows it (bguard 3.1.0).
+  bguard explain --cmd 'git status' --json
+  printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard check --provider claude --json
+  bguard test-policy example.toml --json
+
+bguard hook --provider claude [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl]
+bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]
+bguard dispatch --provider claude [--policy FILE] [--policy-dir DIR] [--escalate-cmd PATH] [--escalate-arg ARG ...] [--audit LOG.jsonl]
+bguard explain [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]
+bguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]
+bguard test-policy [FILE] [--policy-dir DIR] [--json]
+bguard torture-check --all
+bguard --version
+--policy-dir DIR is repeatable. Directories load in order after the policy file.
+Providers: auto claude codex antigravity muse droid cursor mcp
+
+Group A blocks secret access, forced or deleting pushes, gh credential operations,
+admin merges and catastrophic filesystem commands. Everything else is allowed by default
+unless local policy denies or defers it.
+Replay and test-policy need a policy file or directory. Explain needs --cmd or --file.
+Exit 0 allow or pass, 1 mismatches or failed torture check, 2 blocked check/explain, invalid input or usage.
+Claude hook and dispatch return 0 for a delivered decision, including denial.
+Dispatch forwards an escalated command's exit status. Host approvals still apply.
+"#
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let a = std.os.args()
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 3.0.0\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 3.1.0\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {
@@ -282,14 +328,28 @@ pub fn main() -> u8 {
             return 0
         }
         let o = options(a) ?? {
-            if !a.is_empty() && a[0] == "dispatch" { return emit(deny("usage","invalid arguments"),"claude","dispatch") }
+            std.sys.Stdio.eprintln(usage_text())
+            if !a.is_empty() && a[0] == "dispatch" {
+                let _ = emit(deny("usage","invalid arguments. See bguard dispatch --help"),"claude","dispatch")
+                return 2
+            }
             return emit(deny("usage","invalid arguments"),"auto","check")
         }
         run(o) ?? { emit(deny("io","operation failed"),o.provider,o.mode) }
     }
 }
 
+test "replay counts blank, CRLF, invalid and final unterminated records" {
+    provide { std.sys.Host } {
+        let n = Counts {}
+        let event = r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#
+        replay_lines(" \r\n$event\r\nbad\n$event", "claude", Policy {}, mut n)
+        assert n.total == 3 && n.invalid == 1 && n.allow == 2 && n.deny == 1
+    }
+}
+
 test "subcommand help flags are recognized" {
+    assert is_help_request(["--help","dispatch"])
     assert is_help_request(["--help"])
     assert is_help_request(["-h"])
     assert is_help_request(["hook", "--help"])

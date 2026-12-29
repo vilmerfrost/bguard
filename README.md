@@ -1,4 +1,14 @@
-# bguard v3.0.0
+# bguard v3.1.0
+
+## Quick start for agents
+
+Start with `bguard explain --cmd 'git status' --json`. Use `bguard --version` to check the installed build and `bguard explain --help` for syntax. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
+
+`explain` inspects text without executing it. A blocked `check` returns 2. Claude `hook` and `dispatch` return 0 when they deliver a deny decision, so inspect the decision before acting.
+
+Replay borrows records from the validated log. Nested objects can be checked without an extra copy. The hard denylist, policy precedence and host approval rules still apply.
+
+`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. Only `--policy-dir` and `--escalate-arg` are repeatable.
 
 **Zero-Friction Hard-Denylist**. All seven adapters now allow valid calls by default on every host and repository. Group A and explicit policy denials or deferrals still block calls. No command registration is required. Upgrading from v2 opens access to arbitrary tools, scripts, network requests and repository changes. Review host approvals and add any local restrictions before upgrading.
 
@@ -193,7 +203,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 65 unit tests and 44 torture checks cover the seven provider formats, 188 hostile cases, over 1,000 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 20 policy cases.
+Run the commands in [AGENTS.md](AGENTS.md). The 67 unit tests and 44 torture checks cover the seven provider formats, 188 hostile cases, over 1,000 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 20 policy cases.
 
 ### Cold dispatch benchmark
 
@@ -205,3 +215,14 @@ Build the release binary first. From the repository root run
 ```
 
 The Blood harness starts 50 fresh `./bguard dispatch --provider claude --policy example.toml --escalate-cmd /bin/cat` processes. It pipes a Claude Bash event for `git status` and requires exit 0, exactly `{}` followed by LF and empty stderr. The median in nanoseconds includes spawn through exit. Timing depends on host load and filesystem state.
+
+## Release measurements
+
+Replay 16,000 synthetic Claude Bash events for `git status` with `--policy example.toml --json`. Both builds used Blood 0.0.26. Each cell gives the median of seven runs from 3.0.0 to 3.1.0. Wall time includes process launch and the timing utility. Peak RSS comes from `/usr/bin/time -l` on macOS and GNU time on Linux.
+
+| Host | Wall time (ms) | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| macOS arm64 | 488.974 → 479.267 | 5536 → 3888 |
+| Linux x86_64 | 373.486 → 348.280 | 5760 → 4096 |
+
+Median Mac user plus system CPU increased from 0.45 s to 0.47 s. These results cover replay, not live provider integration. Timings depend on host load.

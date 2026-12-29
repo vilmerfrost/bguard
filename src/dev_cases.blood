@@ -1,6 +1,22 @@
 namespace bguard
 
 // These are inputs to evaluate, never commands run by the test process.
+test "daily tools stay available and Group A explains the decisive flag" {
+    provide { std.sys.Host } {
+        for cmd in ["chmod +x tool", "git worktree list", "cat <<EOF\nhello\nEOF", "echo ok; ls ~/src | head",
+                    "gh pr merge 12 --squash", "bgit status", "btest run --repo .", "blood-engines sync"] {
+            assert action(cmd) == "allow"
+        }
+        for pair in [("gh pr merge 12 --admin","--admin"), ("git push --force-with-lease","--force-with-lease")] {
+            let v = evaluate(ToolEvent { command: pair.0.clone() }, Policy {})
+            assert v.action == "deny" && v.reason.contains(pair.1)
+        }
+        let p = policy_text("[[rules]]\nid='daily'\naction='allow'")?
+        let v = evaluate(ToolEvent { command: "git status" }, p)
+        assert p.loaded && v.action == "allow" && v.reason != ""
+    }
+}
+
 fn frictionless() -> bool needs { std.sys.Fs, std.sys.Env } {
     for s in ["NODE_ENV=test npm test","TEST_WARM_PG=1 btest","PORT=3000 node server","PYTHONPATH=. pytest",
         "# comment\ngit status # cat .env","ls src/*.ts","ls src/[ab]?.{ts,js}","echo {1..5}","! git diff --quiet",
