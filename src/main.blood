@@ -316,6 +316,60 @@ Dispatch forwards an escalated command's exit status. Host approvals still apply
 "#
 }
 
+fn known_flags(mode: str) -> Vec<str> {
+    let list: str = match mode {
+        "check" => "--provider --policy --policy-dir --audit --stream --json",
+        "hook" => "--provider --policy --policy-dir --audit --json",
+        "dispatch" => "--provider --policy --policy-dir --audit --escalate-cmd --escalate-arg",
+        "explain" => "--tool --cmd --file --policy --policy-dir --json",
+        "replay" => "--policy --policy-dir --log --provider --json",
+        "test-policy" => "--policy-dir --json",
+        _ => "--all",
+    }
+    list.split(" ")
+}
+
+// Only a plain lowercase name is repeated, cut at `=`. Anything else could hold a value.
+fn flag_name(word: str) -> str {
+    let name = word[..word.find("=") ?? word.len()].clone()
+    if name.is_empty() || name.len() > 32 { return "" }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'a' && b <= 'z' || b == '-') { return "" }
+    }
+    " $name"
+}
+
+// Say what options() refused.
+fn usage_reason(a: Vec<str>) -> str {
+    if a.is_empty() { return "missing command" }
+    if !one(a[0], ["check","hook","dispatch","explain","replay","test-policy","torture-check"]) { return "unknown command${flag_name(a[0])}" }
+    let flags = known_flags(a[0])
+    let i: u64 = 1
+    while i < a.len() {
+        let k = a[i]
+        i += 1
+        if !k.starts_with("-") { continue }
+        if !flags.contains(k) { return "unknown flag${flag_name(k)} for bguard ${a[0]}" }
+        if one(k, ["--json","--stream","--all"]) { continue }
+        if i >= a.len() || a[i].trim() == "" { return "missing value for $k" }
+        i += 1
+    }
+    "invalid arguments"
+}
+
+test "usage denials name the refused flag without its value" {
+    assert usage_reason(["explain","--bogus"]) == "unknown flag --bogus for bguard explain"
+    assert usage_reason(["check","--region=hunter2"]) == "unknown flag --region for bguard check"
+    assert usage_reason(["explain","--Pa55"]) == "unknown flag for bguard explain"
+    assert usage_reason(["explain","--cmd"]) == "missing value for --cmd"
+    assert usage_reason(["explain","--cmd","--bogus"]) == "invalid arguments"
+    assert usage_reason(["bogus"]) == "unknown command bogus"
+    for mode in ["check","hook","dispatch","explain","replay","test-policy"] {
+        for flag in known_flags(mode) { assert !usage_reason([mode.clone(), flag.clone(), "x"]).starts_with("unknown") }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let a = std.os.args()
@@ -330,10 +384,10 @@ pub fn main() -> u8 {
         let o = options(a) ?? {
             std.sys.Stdio.eprintln(usage_text())
             if !a.is_empty() && a[0] == "dispatch" {
-                let _ = emit(deny("usage","invalid arguments. See bguard dispatch --help"),"claude","dispatch")
+                let _ = emit(deny("usage","${usage_reason(a)}. See bguard dispatch --help"),"claude","dispatch")
                 return 2
             }
-            return emit(deny("usage","invalid arguments"),"auto","check")
+            return emit(deny("usage",usage_reason(a)),"auto","check")
         }
         run(o) ?? { emit(deny("io","operation failed"),o.provider,o.mode) }
     }

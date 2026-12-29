@@ -8,7 +8,7 @@ Start with `bguard explain --cmd 'git status' --json`. Use `bguard --version` to
 
 Replay borrows records from the validated log. Nested objects can be checked without an extra copy. The hard denylist, policy precedence and host approval rules still apply.
 
-`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. Only `--policy-dir` and `--escalate-arg` are repeatable.
+`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown flag or the flag without a value, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. Only `--policy-dir` and `--escalate-arg` are repeatable.
 
 **Zero-Friction Hard-Denylist**. All seven adapters now allow valid calls by default on every host and repository. Group A and explicit policy denials or deferrals still block calls. No command registration is required. Upgrading from v2 opens access to arbitrary tools, scripts, network requests and repository changes. Review host approvals and add any local restrictions before upgrading.
 
@@ -203,7 +203,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 67 unit tests and 44 torture checks cover the seven provider formats, 188 hostile cases, over 1,000 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 20 policy cases.
+Run the commands in [AGENTS.md](AGENTS.md). The 68 unit tests and 44 torture checks cover the seven provider formats, 188 hostile cases, over 1,000 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 20 policy cases.
 
 ### Cold dispatch benchmark
 

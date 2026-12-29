@@ -4,7 +4,7 @@ Build with Blood 0.0.26. Check `bguard --version`, `bguard explain --help` and `
 
 Replay borrows records from the validated log. Nested objects can be checked without an extra copy. The hard denylist, policy precedence and host approval rules still apply.
 
-`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. Only `--policy-dir` and `--escalate-arg` are repeatable.
+`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown flag or the flag without a value, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. Only `--policy-dir` and `--escalate-arg` are repeatable.
 
 Rule #1 is to run `blood guide` before editing Blood code. Read `blood guide std`, `blood guide packages`, `blood guide ffi` and `blood guide list`. Inspect the symbols with `blood show` and `blood map --hotspots`.
 
@@ -35,4 +35,4 @@ blood build --release -o ./bguard
 bsynth scan --repo . --json
 ```
 
-Require zero lint findings, 67/67 unit tests, 44/44 torture checks, 20/20 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, over 1,000 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.
+Require zero lint findings, 68/68 unit tests, 44/44 torture checks, 20/20 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, over 1,000 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.
