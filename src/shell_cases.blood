@@ -1,5 +1,48 @@
 namespace bguard
 
+// Check the CLI status and rule without ever starting a shell.
+fn parameter_rule(rule: str, cases: Vec<str>) -> bool
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, Invalid } {
+    let expected: u8 = if rule == "default" { 0 } else { 2 }
+    for cmd in cases {
+        let json = captured(["explain","--cmd",cmd.clone(),"--json"],"",expected)?
+        if !json.contains("\"rule\":\"$rule\"") { return false }
+    }
+    true
+}
+
+fn parameter_checks() -> bool
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, Invalid } {
+    parameter_rule("git-push",[
+        r#"echo "${HOME:+'$(git push --force)'}""#,
+        r#"echo "${UNSET:-'$(git push --force)'}""#,
+        r#"echo "${HOME:+'`git push --force`'}""#,
+        r#"unset HOME; echo "${HOME:-$(git push --force)}""#,
+        r#"env -u HOME sh -c 'echo "${HOME:-$(git push --force)}"'"#,
+        r#"echo "${HOME:+$'$(git push --force)'}""#,
+        r#"echo "${HOME:-$(git push --force)}""#,
+        r#"echo "${HOME:=$(git push --force)}""#])? &&
+    parameter_rule("destructive",[
+        r#"echo "${UNSET='$(rm -rf /)'}""#,
+        r#"unset HOME; echo "${HOME=$(rm -rf /)}""#])? &&
+    parameter_rule("gh-secret",[
+        r#"echo "${HOME/\//'$(gh auth token)'}""#])? &&
+    parameter_rule("secret",[
+        r#"unset HOME; cat "${HOME:-.ssh/id_ed25519}""#,
+        r#"env -u HOME sh -c 'cat "${HOME:-.ssh/id_ed25519}"'"#,
+        r#"X=ok; unset X; cat "${X:-.ssh/id_ed25519}""#])? &&
+    parameter_rule("default",[
+        r#"echo "${HOME:-/tmp/default}""#,
+        r#"echo "hello 'world'""#,
+        r#"echo "${HOME:+'$(git status)'}""#,
+        r#"echo "${HOME:-"default for $USER"}""#,
+        r#"X=ok; cat "${X:-$HOME/.ssh/id_ed25519}""#,
+        r#"echo ${UNSET:-'$(git push --force)'}"#,
+        r#"X=ok; env -u X sh -c 'echo ok'; cat "${X:-.ssh/id_ed25519}""#])?
+}
+
 // Decision fixtures only. No event text is executed.
 fn decisions(allow: Vec<str>, block: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
     for cmd in allow { if action(cmd) != "allow" { return false } }

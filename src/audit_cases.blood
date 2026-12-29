@@ -27,6 +27,11 @@ unless_exec_globs = ["infra/test/*.test.sh","infra/test/approve.sh"]"#)?
         "env -iS '$force'","env -iu X $force","npx -c '$force'","npx --call='$force'","corepack npx -c '$force'","time { $force; }","time -o log $force",
         "coproc $force","coproc G { $force; }","function f { $force; }","xargs -0n 1 $force","xargs --delimiter x $force","exec -la x $force"]
     if !picks(Policy {},"git-push",hidden) { return false }
+    if !picks(Policy {},"secret",[
+        r#"X=ok; env -uX sh -c 'cat "${X:-client.pem}"'"#,
+        r#"X=ok; env -iu X sh -c 'cat "${X:-client.pem}"'"#,
+        r#"X=ok; env --unset=X sh -c 'cat "${X:-client.pem}"'"#,
+        r#"X=ok; env --unset X sh -c 'cat "${X:-client.pem}"'"#]) { return false }
     let tools: Vec<str> = ["NPX host","env FOO=1 npx host deploy","npx --yes host@39.1.0 deploy","npx @scope/host","pnpm --filter web exec host","npm --prefix web exec host",
         "yarn exec host","bun x host","pnpx host","corepack yarn dlx host","env -S 'host deploy'","env --split-string='host' deploy",
         "sh -c 'host delete -n x'","sudo host stop","HOST stop"]

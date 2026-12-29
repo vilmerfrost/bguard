@@ -244,7 +244,7 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     names.push("explain CLI identity, inner denials and redaction")
     results.push(inspection_cli() ?? false)
     names.push("parameter operands and substitutions")
-    results.push(expansion_cases())
+    results.push(expansion_cases() && (parameter_checks() ?? false))
     names.push("compound delimiters and fenced bodies")
     results.push(compound_cases())
     names.push("canonical system targets")

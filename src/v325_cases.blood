@@ -107,7 +107,12 @@ fn physical_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { s
     approval(repo,"rm -rf alias",writes).rule == "config" && approval(repo,"rm hosts",p).rule == "destructive"
 }
 
-test "parameter operands and nested substitutions" { provide { std.sys.Host } { assert expansion_cases() } }
+test "parameter operands and nested substitutions" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert expansion_cases()
+        assert parameter_checks()?
+    }
+}
 test "compound delimiters and fenced bodies" { provide { std.sys.Host } { assert compound_cases() } }
 test "canonical system directories and safe temporary children" { provide { std.sys.Host } { assert critical_cases() } }
 test "event offsets, escaped NUL and ignored containers" { assert indexed_cases()? }

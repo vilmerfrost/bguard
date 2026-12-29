@@ -65,8 +65,9 @@ fn ident_byte(b: u8, first: bool) -> bool {
     b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (!first && digit(b) < 10)
 }
 
-// Leave unknown parameters visible without reading arbitrary environment data.
-fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut alternative: bool) -> str {
+// Return the selected literal and separately expose any operand to inspect.
+// A substitution in a default must not replace a known value in the outer argv.
+fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut operand: str) -> str {
     let start = i - 1
     let braced = peek(s,i) == '{'
     if braced { i += 1 }
@@ -76,7 +77,7 @@ fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut alternativ
     if i == id && (digit(b) < 10 || b == '?' || b == '@' || b == '*' || b == 36 || b == '#' || b == '!') { i += 1 }
     let key = s[id..i].clone()
     let fallback = ""
-    let inspect_operand = false
+    let alternate = false
     if braced {
         let at = i
         let level: u64 = 1
@@ -91,12 +92,13 @@ fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut alternativ
         let op: u64 = if suffix.starts_with(":") { 1 } else { 0 }
         let kind = peek(suffix,op)
         if kind == '-' || kind == '=' || kind == '?' || kind == '+' {
-            inspect_operand = kind == '+' || (kind == '?' && (suffix.contains("$$") || suffix.contains("\x60")))
+            alternate = kind == '+'
             fallback = suffix[op + 1..].clone()
+            if alternate || suffix.contains("$$") || suffix.contains("\x60") { operand = fallback.clone() }
         } else if suffix.contains("$$") || suffix.contains("\x60") {
             // Pattern and replacement expressions can run substitutions too.
-            alternative = true
-            return suffix
+            operand = move suffix
+            return ""
         } else if suffix != "" { return s[start..i].clone() }
     }
     let v = if vars.locals.lookup(key) is .Some(value) { value.clone() }
@@ -105,8 +107,9 @@ fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut alternativ
         else if key == "PWD" { std.path.join(vars.pwd,directory) }
         else if key == "USER" { vars.user.clone() }
         else { "" }
-    if !inspect_operand && v != "" { return v }
-    if fallback != "" { alternative = true; return fallback }
+    if !alternate && v != "" { return v }
+    if operand != "" { return "" }
+    if fallback != "" { return fallback }
     s[start..i].clone()
 }
 
@@ -123,12 +126,12 @@ fn nested(s: str, mut i: u64, stop: u8, depth: u64, directory: str,
 }
 
 fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
-    mut vars: ShellVars, delimiter: bool) -> str fails { Invalid } {
+    mut vars: ShellVars, delimiter: bool, initial_quote: u8) -> str fails { Invalid } {
     let buf = std.bytes.Bytes.new()
-    let quote: u8 = 0
+    let quote = initial_quote
     let start = i
     // Expand only a shell tilde prefix. Quoted and escaped tildes are literal.
-    if !delimiter && peek(s,i) == '~' && vars.home.starts_with("/") {
+    if quote == 0 && !delimiter && peek(s,i) == '~' && vars.home.starts_with("/") {
         let next = peek(s,i + 1)
         if next == '/' || next == stop || next == 0 || separator(next) {
             buf.push_str(vars.home)
@@ -145,7 +148,8 @@ fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
             c.dynamic = true
             continue
         }
-        if quote == 0 && (separator(b) || b == stop) { break }
+        // A quoted parameter operand is one word even across inner quotes.
+        if initial_quote == 0 && quote == 0 && (separator(b) || b == stop) { break }
         i += 1
         if quote != 0 && (b == quote || (quote == 1 && b == 39)) { quote = 0; continue }
         if quote == 39 { buf.push_byte(b); continue }
@@ -175,27 +179,30 @@ fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
             continue
         }
         if b == 36 && !delimiter {
-            let alternative = false
-            let value = parameter(s,mut i,vars,c.directory,mut alternative)
-            if alternative && (value.contains("$$") || value.contains("\x60")) {
+            let operand = ""
+            let value = parameter(s,mut i,vars,c.directory,mut operand)
+            if operand.contains("$$") || operand.contains("\x60") {
                 let pos: u64 = 0
                 let arg = Command { directory: c.directory.clone(), depth: c.depth + 1 }
                 if arg.depth > 64 { fail Invalid {} }
-                while pos < value.len() {
-                    if separator(value.byte(pos)) && !process_sub(value,pos) {
-                        buf.push_byte(value.byte(pos))
+                // In a double-quoted expansion apostrophes are ordinary bytes.
+                while pos < operand.len() {
+                    if quote == 0 && separator(operand.byte(pos)) && !process_sub(operand,pos) {
+                        if value == "" { buf.push_byte(operand.byte(pos)) }
                         pos += 1
                     } else {
-                        buf.push_str(word(value,mut pos,mut arg,mut out,0,mut vars,false)?)
+                        let part = word(operand,mut pos,mut arg,mut out,0,mut vars,false,quote)?
+                        if value == "" { buf.push_str(part) }
                     }
                 }
-                if arg.dynamic { c.dynamic = true }
-            } else { buf.push_str(value) }
+                if value == "" && arg.dynamic { c.dynamic = true }
+            } else if value == "" { buf.push_str(operand) }
+            buf.push_str(value)
             continue
         }
         buf.push_byte(b)
     }
-    if i == start || quote != 0 || buf.len() > vars.remaining { fail Invalid {} }
+    if i == start || quote != initial_quote || buf.len() > vars.remaining { fail Invalid {} }
     vars.remaining -= buf.len()
     try { buf.to_str()? } catch { _ => fail Invalid {} }
 }
@@ -219,8 +226,28 @@ fn folded_name(w: str) -> str {
 
 fn shell_name(name: str) -> bool { one(name, ["sh","bash","zsh","dash","ksh"]) }
 
+fn unset_var(mut vars: ShellVars, key: str) {
+    let _ = vars.locals.remove(key)
+    if key == "HOME" { vars.home = "" }
+    if key == "TMPDIR" { vars.tmp = "" }
+    if key == "USER" { vars.user = "" }
+    // PWD normally comes from the working directory, which does not change.
+    if key == "PWD" { vars.locals.insert("PWD","") }
+}
+
+// env -u applies after argument expansion and only to the launched program.
+fn child_script(script: str, c: Command, removed: Vec<str>, mut out: Vec<Command>,
+    mut vars: ShellVars) fails { Invalid } {
+    let local = vars.clone()
+    for key in removed { unset_var(mut local,key) }
+    let pos: u64 = 0
+    let _ = sequence(script,mut pos,0,c.depth + 1,c.directory,mut out,mut local)?
+    vars.remaining = local.remaining
+}
+
 fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars) -> str fails { Invalid } {
     let a = c.argv.clone()
+    let removed = Vec.new<str>()
     let p: u64 = 0
     while p < a.len() {
         let name = folded_name(a[p])
@@ -236,11 +263,11 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
             c.wrapper_args = a.slice(0,p)
             c.argv = a.slice(p,a.len())
             out.push(c.clone())
-            let pos: u64 = 0
-            if name == "eval" {
+            if name == "eval" && removed.is_empty() {
+                let pos: u64 = 0
                 return sequence(script,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
             }
-            nested(script,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
+            child_script(script,c,removed,mut out,mut vars)?
             return c.directory.clone()
         }
         if !wrapper_name(name) || lookup_only(name,a,p + 1) { break }
@@ -260,9 +287,12 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
                 c.wrapper_args = a.slice(0,start)
                 c.argv = a.slice(start,a.len())
                 out.push(c.clone())
-                let pos: u64 = 0
-                nested(script,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
+                child_script(script,c,removed,mut out,mut vars)?
                 return c.directory.clone()
+            }
+            if name == "env" {
+                let key = env_unset(a,p)
+                if key != "" { removed.push(move key) }
             }
             p += 1
             if flag == "--" { break }
@@ -288,8 +318,7 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
     out.push(c.clone())
     let program = package_program(c.argv)
     if program != "" {
-        let pos: u64 = 0
-        nested(program,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
+        child_script(program,c,removed,mut out,mut vars)?
         return c.directory.clone()
     }
     if !c.argv.is_empty() && c.argv[0] == "cd" && c.wrappers.is_empty() {

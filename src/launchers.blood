@@ -75,6 +75,22 @@ fn lookup_only(name: str, a: Vec<str>, next: u64) -> bool {
         (a[next].contains("v") || a[next].contains("V"))
 }
 
+// Only an option before the first value-taking flag can unset a binding.
+fn env_unset(a: Vec<str>, at: u64) -> str {
+    let flag = a[at]
+    if flag.starts_with("--unset=") { return flag[8..].clone() }
+    let next = if at + 1 < a.len() { a[at + 1].clone() } else { "" }
+    if flag == "--unset" { return next }
+    if flag.starts_with("--") { return "" }
+    for i in 1..flag.len() {
+        if has_byte("CPS",flag.byte(i)) { break }
+        if flag.byte(i) == 'u' {
+            return if i + 1 < flag.len() { flag[i + 1..].clone() } else { next }
+        }
+    }
+    ""
+}
+
 // env -S holds a whole command line. Return its text and the remaining words
 // as one program. Quote the remaining words so they stay literal.
 fn split_string(a: Vec<str>, at: u64) -> str {

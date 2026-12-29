@@ -66,7 +66,7 @@ fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
     spaces(s,mut i)
     let begin = i
     let doc = op == "<<" || op == "<<-"
-    let target = word(s,mut i,mut c,mut out,stop,mut vars,doc)?
+    let target = word(s,mut i,mut c,mut out,stop,mut vars,doc,0)?
     if doc {
         let raw = s[begin..i].clone()
         docs.push(HereDoc { delimiter: target.clone(), strip: op == "<<-", quoted: raw != target, shell: false })
@@ -95,7 +95,7 @@ fn loop_body(s: str, mut i: u64, depth: u64, dir: str,
             if i == s.len() || peek(s,i) == ';' || peek(s,i) == 10 { break }
             if peek(s,i) == '#' { i = std.text.find_byte_in(s,i,s.len(),10); break }
             let begin = i
-            let v = word(s,mut i,mut values,mut out,0,mut vars,false)?
+            let v = word(s,mut i,mut values,mut out,0,mut vars,false,0)?
             arguments(v,s[begin..i],mut values.argv,mut vars)?
         }
     }
@@ -242,7 +242,7 @@ fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: V
                 redirect(s,mut i,start,stop,mut c,mut out,mut vars,mut docs,mut body)?
             } else {
                 let begin = i
-                let w = word(s,mut i,mut c,mut out,stop,mut vars,false)?
+                let w = word(s,mut i,mut c,mut out,stop,mut vars,false,0)?
                 if c.argv.is_empty() && assignment(w) { c.assignments.push(move w) }
                 else { arguments(w,s[begin..i],mut c.argv,mut vars)? }
             }
@@ -259,6 +259,12 @@ fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: V
             for w in c.assignments {
                 let eq = w.find("=") ?? { fail Invalid {} }
                 vars.locals.insert(w[0..eq].clone(),w[eq + 1..].clone())
+            }
+        } else if c.argv[0] == "unset" && !piped && !one(c.operator,["|","|&","&"]) {
+            for j in 1..c.argv.len() {
+                let key = c.argv[j]
+                if key == "-f" { break }
+                if !key.starts_with("-") { unset_var(mut vars,key) }
             }
         }
         // Bound stored directory strings when a loop repeatedly changes cwd.
