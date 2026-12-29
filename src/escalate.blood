@@ -63,12 +63,11 @@ fn escalation_selectors(r: Escalation, e: ToolEvent, commands: Vec<Command>) -> 
 }
 
 fn marker_path(path: str, cwd: str) -> str needs { std.sys.Env } fails { Invalid } {
-    if path.starts_with("~/") {
-        let home = std.sys.Env.var("HOME") ?? { fail Invalid {} }
-        if !home.starts_with("/") { fail Invalid {} }
-        return std.path.join(home,path[2..].clone())
+    let expanded = home_path(path)
+    for prefix in ["~",r#"$HOME"#,r#"${HOME}"#] {
+        if expanded == prefix || expanded.starts_with("$prefix/") { fail Invalid {} }
     }
-    std.path.join(cwd,path)
+    std.path.join(cwd,expanded)
 }
 
 fn marker_matches(path: str, directory: bool) -> bool needs { std.sys.Fs } fails { Invalid } {
@@ -84,9 +83,15 @@ fn marker_matches(path: str, directory: bool) -> bool needs { std.sys.Fs } fails
     !listing.entries.is_empty() || !listing.invalid.is_empty()
 }
 
-fn escalation_matches(r: Escalation, e: ToolEvent, commands: Vec<Command>) -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+fn escalation_matches(r: Escalation, e: ToolEvent, commands: Vec<Command>, dest: Destinations) -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     if r.always { return true }
     if !escalation_selectors(r,e,commands)? { return false }
+    if !r.match_write_targets.is_empty() {
+        let hit = for targets in dest.written {
+            if writes_to(r.match_write_targets,dest.base,targets) { break true }
+        } else { false }
+        if !hit { return false }
+    }
     if r.env != "" && (std.sys.Env.var(r.env) ?? "") == "" { return false }
     if !r.equals.is_empty() {
         let value = std.sys.Env.var(r.equals[0]) ?? { return false }
@@ -100,10 +105,11 @@ fn escalation_matches(r: Escalation, e: ToolEvent, commands: Vec<Command>) -> bo
 // Keep the firewall verdict for explain. Only dispatch, explain and inline
 // policy cases probe escalation conditions. No diagnostic ever runs a child.
 fn route(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
-    let v = evaluate(e,p)
+    let dest = Destinations {}
+    let v = evaluate_with_targets(e,p,mut dest)
     if v.action != "allow" { return v }
     for r in p.escalations {
-        let hit = escalation_matches(r,e,v.commands) ?? { return deny("predicate","cannot inspect escalation condition") }
+        let hit = escalation_matches(r,e,v.commands,dest) ?? { return deny("predicate","cannot inspect escalation condition") }
         if hit {
             v.escalate = true
             v.escalate_rule = r.name.clone()

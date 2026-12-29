@@ -1,4 +1,4 @@
-# bguard v3.2.0 — Zero-Friction Hard-Denylist
+# bguard v3.2.1 — Zero-Friction Hard-Denylist
 # All seven providers allow ordinary commands by default. These local rules add restrictions.
 
 [[rules]]
@@ -22,6 +22,10 @@ match_arg = "verify"
 action = "allow"
 
 # Only this trusted executable may receive these paths as command arguments.
+# For a protected installation, point match_exec at the external file,
+# then enable both checks with the actual SHA-256 of that file.
+# require_exec_outside_cwd = true
+# match_exec_sha256 = "<64 hexadecimal digits>"
 # For one path, use allow_secret_glob = "keys/app-login.key" instead.
 [[rules]]
 id = "app-login"
@@ -77,6 +81,7 @@ match_cmd = "git"
 match_arg = "push"
 require_file = ".guard-ready"
 deny_if_file_exists = ".freeze"
+deny_if_dir_nonempty = "$HOME/.config/app/holds"
 require_env = "CI_APPROVED"
 deny_if_env_equals = ["MODE", "readonly"]
 action = "deny"
@@ -131,7 +136,7 @@ expect = "allow"
 [[escalate]]
 name = "review-config"
 match_tools = ["Write", "Edit"]
-match_path_globs = ["config/**"]
+match_write_targets = ["config/**"]
 
 [[test]]
 tool = "Edit"
@@ -222,4 +227,23 @@ expect_rule = "app-settings"
 
 [[tests]]
 cmd = "cat ~/.config/app/options"
+expect = "allow"
+
+[[tests]]
+tool = "Write"
+file = "src/settings.toml"
+expect = "allow"
+
+[[tests]]
+tool = "Read"
+file = "config/settings.toml"
+expect = "allow"
+
+[[tests]]
+cmd = "bcomp run -- bgit --json --no-fence status"
+expect = "deny"
+expect_rule = "secret"
+
+[[tests]]
+cmd = "bcomp run -- git status"
 expect = "allow"

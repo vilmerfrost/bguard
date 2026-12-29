@@ -151,7 +151,7 @@ fn parity() -> bool needs { std.sys.Fs, std.sys.Env } {
     true
 }
 
-fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let dir = std.r#test.TempDir.with_prefix("bguard")?
     let checks: Option<(bool,bool,bool)> = try file_cases(dir.path())
     let modules = directory_cases(dir.path()) ?? false
@@ -179,6 +179,10 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     let launchers = launcher_cases() ?? false
     let writes = write_cases(std.path.join(std.sys.Fs.resolve(dir.path()) ?? "","writes")) ?? false
     let closed = closed_scope(std.path.join(dir.path(),"closed")) ?? false
+    let pinned = pinned_cases(dir.path()) ?? false
+    let routed = routing_cases(dir.path()) ?? false
+    let dispatched = dispatch_markers(dir.path()) ?? false
+    let logged = audit_log_cases(dir.path()) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names: Vec<str> = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
@@ -205,6 +209,22 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     results.push(writes)
     names.push("unproven repo scope")
     results.push(closed)
+    names.push("profile scalars and closing delimiters")
+    results.push(profile_cases())
+    names.push("bcomp run option forms")
+    results.push(bcomp_cases())
+    names.push("bgit global options and fence")
+    results.push(bgit_cases() ?? false)
+    names.push("equal and conflicting provider aliases")
+    results.push(alias_cases() ?? false)
+    names.push("dispatch environment")
+    results.push(dispatched)
+    names.push("executable hash and location")
+    results.push(pinned)
+    names.push("write routing and directory markers")
+    results.push(routed)
+    names.push("private best effort audit log")
+    results.push(logged)
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

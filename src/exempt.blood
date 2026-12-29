@@ -23,6 +23,65 @@ fn exec_matches(selector: str, e: ToolEvent, c: Command) -> bool needs { std.sys
     std.path.normalize(wanted) == std.path.normalize(std.path.join(root,program))
 }
 
+// A subdirectory cwd must not make a sibling in the same checkout trusted.
+fn external_program(base: str, real: str) -> bool needs { std.sys.Fs } {
+    let dir = physical_directory(base) ?? { return false }
+    if inside(dir,real) { return false }
+    loop {
+        let marker = std.path.join(dir,".git")
+        let found = try { std.sys.Fs.stat(marker)?; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false,
+            std.sys.IoError { .. } => return false
+        }
+        if found {
+            if inside(dir,real) { return false }
+            let main = main_repo(dir) ?? { return false }
+            return !inside(main,real)
+        }
+        let parent = std.path.parent(dir) ?? { return true }
+        if parent == dir || parent == "" { return true }
+        dir = move parent
+    }
+}
+
+// Hash bytes through one descriptor. Fail closed on changes during the read.
+fn pinned_bytes(fd: std.os.Fd, expected: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.sys.Fs.stat_fd(fd)?
+    if !(before.kind is .File) || before.nlink != 1 { return false }
+    if expected == "" { return true }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let size: u64 = 0
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_some(fd,mut buf)?
+        if n == 0 { break }
+        size += n
+        if size > before.len { return false }
+        h.update(buf.view_of())
+    }
+    if size != before.len || std.sys.Fs.stat_fd(fd)? != before { return false }
+    let digest = h.finish()
+    for i in 0..32 {
+        if digest[i].to_u64() != digit(expected.byte(2*i))*16 + digit(expected.byte(2*i+1)) { return false }
+    }
+    true
+}
+
+fn verified_exec(r: Rule, base: str, c: Command) -> bool needs { std.sys.Fs, std.sys.Env } {
+    // PATH resolution belongs to the calling shell. Require an explicit file.
+    if c.argv.is_empty() || !c.argv[0].contains("/") { return false }
+    let dir = directory_path(base,c.directory) ?? { return false }
+    let full = std.path.join(dir,c.argv[0])
+    let real = std.sys.Fs.resolve(full) ?? { return false }
+    if real != std.path.normalize(full) || restricted_reader(base_name(real)) { return false }
+    if r.require_exec_outside_cwd && !external_program(base,real) { return false }
+    let fd = std.sys.Fs.open(real,.ReadNonBlockNoFollow) ?? { return false }
+    let valid = pinned_bytes(fd,r.match_exec_sha256) ?? false
+    let closed = try std.sys.Fs.close(move fd)
+    valid && closed.is_ok()
+}
+
 // This must match only the supplied pattern. A bsafe denial on its own
 // says nothing about whether an exemption pattern matches the secret.
 fn secret_glob(pattern: str, path: str) -> bool {

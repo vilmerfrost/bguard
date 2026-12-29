@@ -1,0 +1,177 @@
+namespace bguard
+
+fn profile_cases() -> bool {
+    for s in ["---\nreview_bots:\nsmoke: \"#!/usr/bin/env bash\"\nstatus: off # paused\n---",
+        "---\r\nstatus:\toff\t# paused\r\nsmoke: 'a # b' # note\r\nextra: x#y\r\n---\r\n",
+        "---\nstatus: off\nempty: # ok\n---\nstatus: on"] {
+        if !profile_off(s) { return false }
+    }
+    for s in ["notes\n---\nstatus: off\n---", "---\nstatus: off\nreview_bots:",
+        "---\nstatus: off\nbad\n---","---\nstatus: off#paused\n---","---\nstatus:\n---",
+        "---\nstatus: off\nstatus: off\n---","---\nstatus: on\nsmoke: status#off\n---"] {
+        if profile_off(s) { return false }
+    }
+    true
+}
+
+fn bcomp_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = Policy {}
+    for flag in ["--session","--kind","--max-lines","--boundary","--save-raw-dir","--max-capture-bytes"] {
+        if !picks(p,"git-push",["bcomp run $flag 1 -- git push --force","bcomp run $flag=1 git push --force"]) { return false }
+    }
+    picks(p,"git-push",["bcomp run -- git push --force origin main"]) &&
+        picks(p,"admin-merge",["bcomp run --raw -- gh pr merge 1 --admin"]) &&
+        picks(p,"secret",["bcomp run --session s1 -- cat .env"]) &&
+        picks(p,"destructive",["bcomp run -- rm -rf /"]) &&
+        picks(p,"default",["bcomp run -- git status","bcomp run -- blood test","bcomp pack --repo ."])
+}
+
+fn bgit_cases() -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let p = policy_text("[[rules]]\nid='change'\naction='deny'\nmatch_cmds=['bgit']\nmatch_args_any=['add','commit','merge']\n[[escalate]]\nname='log'\nmatch_commands=['bgit log*']")?
+    for cmd in ["bgit --no-fence status","env bgit add . --no-fence","bash -c 'bgit --no-fence log'",
+        "bcomp run -- bgit -C /other --json --no-fence commit","bgit --json status --no-fence"] {
+        let v = evaluate(ToolEvent { command: cmd.clone() },p)
+        if v.deny_code != "secret" || !v.reason.contains("bsafe") { return false }
+    }
+    picks(p,"change",["bgit -C /other commit -m x","bgit --json add .","bgit --json -C /other merge topic"]) &&
+        picks(p,"default",["bgit -C add status","echo bgit --no-fence"]) &&
+        route(ToolEvent { command: "bgit --json -C /other log" },p).escalate
+}
+
+fn alias_cases() -> bool fails { Invalid } {
+    for provider in ["codex","muse"] {
+        let e = normalize(r#"{"tool":"exec_command","tool_name":"exec_command","input":{"cmd":"git status","command":"git\u0020status","workdir":".","cwd":"."}}"#,provider)?
+        if e.command != "git status" { return false }
+        let f = normalize(r#"{"tool_name":"Write","tool_input":{"path":"a","filePath":"a","file_path":"a"}}"#,provider)?
+        if f.file_path != "a" { return false }
+    }
+    invalid_json(r#"{"cmd":"ls","command":"pwd"}"#) &&
+        invalid_json(r#"{"path":"one","file_path":"two"}"#) &&
+        invalid_json(r#"{"cmd":"ls","cmd":"ls"}"#)
+}
+
+fn pinned_cases(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    let base = std.sys.Fs.resolve(dir)?
+    let repo = "$base/project"
+    std.sys.Fs.make_dir_all("$repo/.git")?
+    std.sys.Fs.make_dir_all("$repo/sub")?
+    let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let prefix = "[[rules]]\nid='pin'\naction='allow'\nmatch_cmd='approve'\nallow_secret_globs=['keys/login.key']\n"
+    let p = policy_text("$prefix\nmatch_exec_sha256='$digest'\nrequire_exec_outside_cwd=true")?
+    std.sys.write_text("$base/approve","abc")?
+    std.sys.write_text("$repo/approve","abc")?
+    let cmd = "$base/approve keys/login.key"
+    if approval(repo,cmd,p).rule != "pin" || approval(repo,"./approve keys/login.key",p).rule != "secret" ||
+        approval("$repo/sub","$repo/approve keys/login.key",p).rule != "secret" ||
+        approval(repo,"approve keys/login.key",p).rule != "secret" { return false }
+    std.sys.write_text("$base/approve","abd")?
+    if approval(repo,cmd,p).rule != "secret" { return false }
+    for invalid in ["match_exec_sha256='short'","match_exec_sha256='z${digest[1..]}'","require_exec_outside_cwd='true'"] {
+        if (try policy_text("$prefix$invalid")).is_ok() { return false }
+    }
+    true
+}
+
+fn routing_cases(root: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let p = policy_text(r#"[[rules]]
+id="paused"
+action="deny"
+deny_if_dir_nonempty="$HOME/pending"
+[[escalate]]
+name="state"
+match_write_targets=["state/**"]"#)?
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME",root)
+        std.sys.Fs.make_dir_all("$root/pending")?
+        let e = ToolEvent { tool_name: "Write", cwd: root.clone(), file_path: "state/item" }
+        if !route(e,p).escalate { return false }
+        e.tool_name = "Edit"
+        if !route(e,p).escalate { return false }
+        e.file_path = "src/item"
+        if routed_action(route(e,p)) != "allow" { return false }
+        if !route(ToolEvent { cwd: root.clone(), command: "tee state/item" },p).escalate ||
+            route(ToolEvent { cwd: root.clone(), command: "cat state/item" },p).escalate { return false }
+        std.sys.write_text("$root/pending/.marker","")?
+        if route(e,p).rule != "paused" { return false }
+        std.sys.Fs.remove("$root/pending/.marker")?
+        route(e,p).action == "allow"
+    }
+}
+
+fn dispatch_markers(root: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let policy = "$root/markers.toml"
+    std.sys.write_text(policy,"[[escalate]]\nname='child'\nalways=true")?
+    let args: Vec<str> = ["dispatch","--provider","codex","--policy",policy.clone(),"--escalate-cmd","/usr/bin/env"]
+    let out = cli_fixture(args,r#"{"command":"git status","cmd":"git status"}"#,root)?
+    let lines = out.stdout.split("\n")
+    successful(out) && lines.contains("BGUARD_VERSION=3.2.1") && lines.contains("BGUARD_DISPATCHED=1") &&
+        lines.contains("GUARD_MODE=strict") && !lines.contains("BGUARD_VERSION=old") && !lines.contains("BGUARD_DISPATCHED=0")
+}
+
+fn audit_log_cases(root: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let log = "$root/native-blocks.jsonl"
+    let policy = "$root/audit.toml"
+    std.sys.write_text(policy,"[[rules]]\nid='review'\nmatch_tool='Edit'\naction='defer'")?
+    let args: Vec<str> = ["hook","--provider","claude","--policy",policy.clone(),"--audit-log",log.clone()]
+    let raw = r#"{"tool_name":"Bash","command":"cat .env hidden-text"}"#
+    let allowed = cli_fixture(args,r#"{"command":"git status"}"#,root)?
+    if !successful(allowed) || allowed.stdout != "{}\n" || std.sys.Fs.exists(log)? { return false }
+    let denied = cli_fixture(args,raw,root)?
+    if !successful(denied) || !denied.stdout.contains("secret -") { return false }
+    args[0] = "dispatch"
+    let edit = r#"{"tool_name":"Edit","tool_input":{"path":"a","file_path":"a","content":"hidden-text"}}"#
+    if !blocked(cli_fixture(args,edit,root)?,"review") { return false }
+    let text = std.sys.Fs.read_text(log)?
+    if (std.sys.Fs.stat(log)?.mode & 511) != 384 || text.contains("hidden-text") { return false }
+    let lines = text.split("\n")
+    if lines.len() != 3 || lines[2] != "" { return false }
+    let first = std.json.decode<AuditLine>(lines[0])?
+    let second = std.json.decode<AuditLine>(lines[1])?
+    if first.hook != "bguard" || first.ts <= 0 || first.code != "secret" || first.decision != "deny" ||
+        first.tool != "Bash" || second.decision != "defer" || second.target != "a" || second.code != "review" { return false }
+    args[6] = "$root/missing-dir/log"
+    if !blocked(cli_fixture(args,edit,root)?,"review") { return false }
+    args[0] = "hook"
+    cli_fixture(args,raw,root)?.stdout == denied.stdout
+}
+
+test "dispatch replaces stale marker variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("BGUARD_DISPATCHED","0")
+        std.sys.Env.TestControl.set("BGUARD_VERSION","stale")
+        std.sys.Env.TestControl.set("KEEP","yes")
+        let vars = dispatch_env()?
+        assert vars.contains("BGUARD_DISPATCHED=1") && vars.contains("BGUARD_VERSION=3.2.1")
+        assert vars.contains("KEEP=yes") && !vars.contains("BGUARD_VERSION=stale") && !vars.contains("BGUARD_DISPATCHED=0")
+    }
+}
+
+test "best effort log is specific to hook and dispatch" {
+    for mode in ["hook","dispatch"] {
+        let args: Vec<str> = [mode.clone(),"--provider","claude","--audit-log","events"]
+        assert options(args)?.audit_log == "events"
+        args.push("--audit-log")
+        args.push("other")
+        assert (try options(args)).is_err()
+    }
+    assert (try options(["check","--audit-log","events"])).is_err()
+}
+
+test "profile supports empty scalars and literal hashes" { assert profile_cases() }
+test "bcomp forwards all run flags to native checks" { provide { std.sys.Host } { assert bcomp_cases() } }
+test "bgit globals preserve subcommands and the secret fence" { provide { std.sys.Host } { assert bgit_cases()? } }
+test "equal event aliases agree after decoding" { assert alias_cases()? }
+test "secret exemptions check the physical executable and exact digest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pinned")?
+        defer std.r#test.TempDir.close(move tmp)?
+        assert pinned_cases(tmp.path())?
+    }
+}
+test "write escalation and directory conditions share policy semantics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("routing")?
+        defer std.r#test.TempDir.close(move tmp)?
+        assert routing_cases(tmp.path())?
+    }
+}

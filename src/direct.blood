@@ -103,7 +103,7 @@ fn code_cases() -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid, std.j
     true
 }
 
-fn direct_cases() -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid, std.Malformed, std.json.Bad } {
+fn direct_cases() -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { Invalid, std.Malformed, std.json.Bad } {
     let o = options(["hook","--provider","claude"])?
     let p = policy_text("[[rules]]\nid='locked'\naction='deny'\nreason='Protected file'\ndeny_code='protected-path'")?
     let event = r#"{"tool_name":"Edit","tool_input":{"file_path":"index.txt"}}"#
@@ -163,7 +163,7 @@ test "deny codes survive receipt serialization" {
 }
 
 test "direct Claude decisions use a separate exit contract" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         assert direct_cases()?
         assert (try options(["hook","--provider","cursor"])).is_err()
         assert (try options(["hook","--provider","claude","--stream"])).is_err()
@@ -180,7 +180,7 @@ test "arrays and predicate schema reject ambiguous or invalid inputs" {
 }
 
 test "direct hook blocks bad policies, audit failures, malformed events and defer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("bguard")?
         defer std.r#test.TempDir.close(move dir)?
         let rules = dir.join("rules")?
@@ -331,7 +331,7 @@ if_env_equals=["MODE","strict"]
 }
 
 test "dispatch bounds raw input before reading policy and denies invalid bytes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let raw = "{\"command\":\"ls\"}"
         let pad = " "
         while pad.len() < 1048576 { pad = "$pad$pad" }

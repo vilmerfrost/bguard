@@ -58,6 +58,28 @@ fn main_repo(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
     }
 }
 
+// A comment needs separation from a scalar. Quoted hashes are data.
+fn profile_scalar(rest: str) -> str {
+    let value = rest.trim()
+    let quote = peek(value,0)
+    let quoted = quote == '"' || quote == 39
+    let i: u64 = if quoted { 1 } else { 0 }
+    while i < value.len() {
+        let b = value.byte(i)
+        if quoted {
+            if quote == '"' && b == '\\' { i += 2; continue }
+            if b == quote {
+                if quote == 39 && peek(value,i + 1) == 39 { i += 2; continue }
+                quoted = false
+            }
+        } else if b == '#' && (i == 0 || value.byte(i-1) == ' ' || value.byte(i-1) == 9) {
+            return value[..i].trim()
+        }
+        i += 1
+    }
+    value
+}
+
 // Deliberately accept only a flat front matter mapping. Ambiguous values,
 // duplicate keys, indentation or an unfinished document never grant bypass.
 fn profile_off(s: str) -> bool {
@@ -80,11 +102,9 @@ fn profile_off(s: str) -> bool {
         let key = line[..colon].clone()
         if !keys.insert(key.clone()) { return false }
         let rest = line[colon + 1..].clone()
-        if !rest.starts_with(" ") && !rest.starts_with("\t") { return false }
-        let hash = rest.find("#") ?? rest.len()
-        if hash < rest.len() && rest.byte(hash - 1) != ' ' && rest.byte(hash - 1) != 9 { return false }
-        let value = rest[..hash].trim()
-        if value == "" { return false }
+        if rest != "" && !rest.starts_with(" ") && !rest.starts_with("\t") { return false }
+        let value = profile_scalar(rest)
+        if value == "" { continue }
         if value.starts_with("\"") {
             if (try std.json.decode<str>(value)).is_err() { return false }
         } else if value.starts_with("'") {

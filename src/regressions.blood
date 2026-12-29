@@ -124,7 +124,7 @@ test "everyday commands stay usable" {
 }
 
 test "hook passthrough preserves host approval" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         assert passthrough()
         provide { std.sys.Stdio.Capture } {
             for s in [r#"{"hook_event_name":"beforeShellExecution","command":"git push origin main"}"#,

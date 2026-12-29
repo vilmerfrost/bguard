@@ -6,7 +6,7 @@ fn cli_fixture(args: Vec<str>, raw: str, home: str) -> std.sys.Output needs { st
     let cmd = std.sys.command(std.sys.Process.self_path()?)
     cmd.args = args.clone()
     cmd.timeout_ns = 10000000000
-    if home != "" { cmd.env = .Some(["HOME=$home","GUARD_MODE=strict"]) }
+    if home != "" { cmd.env = .Some(["HOME=$home","GUARD_MODE=strict","BGUARD_VERSION=old","BGUARD_DISPATCHED=0"]) }
     let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
     let sent = try child.write_all(raw)
     if !sent.is_ok() {

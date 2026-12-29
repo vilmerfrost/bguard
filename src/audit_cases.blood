@@ -21,7 +21,7 @@ action = "deny"
 match_cmd_globs = ["*deploy*.sh","infra/*.sh"]
 unless_exec_globs = ["infra/test/*.test.sh","infra/test/approve.sh"]"#)?
     let force = "git push --force"
-    let hidden: Vec<str> = ["bash -c -e '$force'","bash -c -- '$force'","bash -ceuo pipefail '$force'","bash -oe pipefail -c '$force'",
+    let hidden: Vec<str> = ["bcomp run -- $force","bcomp run --verbatim --exact-context --force-compress env $force","bash -c -e '$force'","bash -c -- '$force'","bash -ceuo pipefail '$force'","bash -oe pipefail -c '$force'",
         "sudo -Hu root $force","sudo -C 3 $force","sudo -EHu root $force","doas -u root $force","setsid $force","stdbuf -o0 $force",
         "env -iS '$force'","env -iu X $force","npx -c '$force'","npx --call='$force'","corepack npx -c '$force'","time { $force; }","time -o log $force",
         "coproc $force","coproc G { $force; }","function f { $force; }","xargs -0n 1 $force","xargs --delimiter x $force","exec -la x $force"]

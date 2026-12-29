@@ -66,7 +66,14 @@ fn pick(m: Map<str,str>, keys: [str]) -> str fails { Invalid } {
     let raw = ""
     for k in keys {
         if m.lookup(k) is .Some(value) {
-            if raw != "" { fail Invalid {} }
+            // Exact duplicate keys are rejected by scan_json. Distinct aliases
+            // may agree, including JSON strings with different escape spelling.
+            if raw != "" && raw != value {
+                if !raw.starts_with("\"") || !value.starts_with("\"") { fail Invalid {} }
+                let a = std.json.decode<str>(raw) ?? { fail Invalid {} }
+                let b = std.json.decode<str>(value) ?? { fail Invalid {} }
+                if a != b { fail Invalid {} }
+            }
             raw = value.clone()
         }
     }

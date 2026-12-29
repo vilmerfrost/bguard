@@ -20,20 +20,36 @@ pub fn main() fails { std.sys.IoError } {
         let writes = tmp.join("writes.toml")?
         std.sys.write_text(writes,rules)?
         measure(f,"writes",writes)?
+        for item in [("git-push","bcomp run -- git push --force origin main"),
+            ("admin-merge","bcomp run --raw -- gh pr merge 1 --admin"),
+            ("secret","bcomp run --session s1 -- cat .env"),
+            ("destructive","bcomp run -- rm -rf /")] {
+            sample(f,Sample { label: item.0.clone(), line: item.1.clone(), code: item.0.clone() })?
+        }
     }
 }
 
 struct Fixture { repo: str, state: str }
 
 fn measure(f: Fixture, policy: str, file: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let line: str = if policy == "writes" { "mkdir -p dist && cp -r src/a src/b dist/ && rm -rf dist/tmp old && touch dist/stamp && git add README.md src docs" }
+        else { "git status" }
+    sample(f,Sample { label: policy.clone(), file: file.clone(), line })?
+}
+
+struct Sample { label: str, file: str = "", line: str, code: str = "" }
+
+fn sample(f: Fixture, spec: Sample) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = spec.file
+    let policy = spec.label
+    let line = spec.line
+    let code = spec.code
     let cmd = std.sys.command("./bguard")
     cmd.args = ["dispatch","--provider","claude","--repo-state-dir",f.state.clone(),"--escalate-cmd","/bin/cat"]
     if file != "" {
         cmd.args.push("--policy")
         cmd.args.push(file.clone())
     }
-    let line: str = if policy == "writes" { "mkdir -p dist && cp -r src/a src/b dist/ && rm -rf dist/tmp old && touch dist/stamp && git add README.md src docs" }
-        else { "git status" }
     cmd.timeout_ns = 10000000000
     let event = "{\"cwd\":${std.json.encode(f.repo)},\"tool_name\":\"Bash\",\"tool_input\":{\"command\":${std.json.encode(line)}}}"
     let samples = Vec.new<u64>()
@@ -47,7 +63,10 @@ fn measure(f: Fixture, policy: str, file: str) needs { std.sys.Process, std.sys.
         }
         let out = std.sys.IoChild.close(move child)?
         samples.push(std.perf.now_ns() - start)
-        if out.status != (std.sys.Exit.Code { code: 0 }) || out.stdout != "{}\n" || out.stderr != "" {
+        let correct = if code == "" { out.stdout == "{}\n" } else {
+            out.stdout.contains("\"permissionDecision\":\"deny\"") && out.stdout.contains("\"deny_code\":\"$code\"")
+        }
+        if out.status != (std.sys.Exit.Code { code: 0 }) || !correct || out.stderr != "" {
             fail std.sys.io(.Invalid,"unexpected dispatch response")
         }
     }

@@ -11,6 +11,8 @@ pub struct Rule {
     unless_exec_globs: Vec<str> = [],
     match_write_targets: Vec<str> = [],
     id: str = "", action: str = "", reason: str = "", deny_code: str = "",
+    match_exec_sha256: str = "", require_exec_outside_cwd: bool = false,
+    deny_if_dir_nonempty: str = "",
     exec: str = "", allow_secret_globs: Vec<str> = [],
     cmd: str = "", arg: str = "", tools: Vec<str> = [], globs: Vec<str> = [],
     require_file: str = "", deny_if_file_exists: str = "", require_env: str = "",
@@ -18,6 +20,7 @@ pub struct Rule {
 }
 
 pub struct Escalation {
+    match_write_targets: Vec<str> = [],
     name: str = "", always: bool = false,
     tools: Vec<str> = [], paths: Vec<str> = [], commands: Vec<str> = [], substrings: Vec<str> = [],
     file: str = "", dir: str = "", env: str = "", equals: Vec<str> = [],
@@ -134,7 +137,7 @@ fn destructive_program(name: str) -> bool {
 
 fn governed(name: str) -> bool {
     destructive_program(name) || shell_name(name) ||
-        one(name,["eval","git","gh","npm","pnpm","yarn","bun","cargo","make","rg","sort","cd",
+        one(name,["eval","git","bgit","bcomp","gh","npm","pnpm","yarn","bun","cargo","make","rg","sort","cd",
             "sudo","env","timeout","nohup","nice","command","exec","xargs","builtin",
             "doas","setsid","stdbuf","ionice","caffeinate"])
 }
@@ -241,6 +244,9 @@ fn protected_operand(where: str, value: str) -> Verdict {
 
 fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
+    if !a.is_empty() && lower_ascii(base_name(a[0])) == "bgit" && a.contains("--no-fence") {
+        return deny("secret","bgit --no-fence disables the bsafe secret fence. Remove --no-fence and keep the fence enabled.")
+    }
     let root = directory_path(cwd,c.directory) ?? { return deny("secret","Protected shell directory. Use a non-sensitive path within the checkout.") }
     for w in c.wrapper_args {
         if !safe_argument(root,w) { return protected_operand("Wrapper argument",w) }
@@ -297,7 +303,11 @@ fn triggered(r: Rule, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } fails 
         if !(st.kind is .File) { return true }
     }
     if r.deny_if_file_exists != "" && std.sys.Fs.exists(std.path.join(cwd,r.deny_if_file_exists))? { return true }
-    r.require_file == "" && r.deny_if_file_exists == "" && r.require_env == "" && r.deny_if_env_equals.is_empty()
+    if r.deny_if_dir_nonempty != "" {
+        let path = marker_path(r.deny_if_dir_nonempty,cwd) ?? { fail std.sys.io(.Invalid,"directory marker") }
+        if marker_matches(path,true) ?? { fail std.sys.io(.Invalid,"directory marker") } { return true }
+    }
+    r.deny_if_dir_nonempty == "" && r.require_file == "" && r.deny_if_file_exists == "" && r.require_env == "" && r.deny_if_env_equals.is_empty()
 }
 
 // base is the physical event directory and targets the paths c writes. Both
@@ -308,6 +318,7 @@ fn matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, r
         if r.action == "allow" || !c.wrappers.contains(r.cmd) { return false }
     }
     if r.exec != "" && !exec_matches(r.exec,e,c) { return false }
+    if (r.match_exec_sha256 != "" || r.require_exec_outside_cwd) && !verified_exec(r,base,c) { return false }
     if r.arg != "" {
         if c.argv.len() < 2 { return false }
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
@@ -326,7 +337,9 @@ fn matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, r
     false
 }
 
-fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+struct Destinations { base: str = "", written: Vec<Vec<Target>> = [] }
+
+fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     if e.cwd.len() > 4096 || !(bsafe.fence.check_path(fence(),e.cwd) is .Allow) { return deny("cwd","unsafe working directory") }
     let root = try { std.sys.Fs.resolve(e.cwd)? } catch { std.sys.IoError { .. } => return deny("cwd","unresolved working directory") }
     if !(bsafe.fence.check_path(fence(),root) is .Allow) { return deny("cwd","unsafe working directory") }
@@ -348,15 +361,18 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sy
             }
         }
     }
-    let written = Vec.new<Vec<Target>>()
     let watched = for r in p.rules { if !r.match_write_targets.is_empty() { break true } } else { false }
-    for c in cmds { written.push(if watched { write_targets(e,root,c) } else { [] }) }
-    if cmds.is_empty() { written.push(if watched { write_targets(e,root,Command {}) } else { [] }) }
+    if !watched {
+        for r in p.escalations { if !r.match_write_targets.is_empty() { watched = true; break } }
+    }
+    dest.base = root.clone()
+    for c in cmds { dest.written.push(if watched { write_targets(e,root,c) } else { [] }) }
+    if cmds.is_empty() { dest.written.push(if watched { write_targets(e,root,Command {}) } else { [] }) }
     let best = Verdict {}
     let selected = false
     for r in p.rules {
-        let hit = cmds.is_empty() && matches(r,e,root,Command {},written[0],resolved)
-        for i in 0..cmds.len() { if matches(r,e,root,cmds[i],written[i],resolved) { hit = true; break } }
+        let hit = cmds.is_empty() && matches(r,e,root,Command {},dest.written[0],resolved)
+        for i in 0..cmds.len() { if matches(r,e,root,cmds[i],dest.written[i],resolved) { hit = true; break } }
         if hit {
             let active = triggered(r,root) ?? { return deny("predicate","cannot inspect rule condition") }
             if !active { continue }
@@ -369,6 +385,11 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sy
 }
 
 pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+    let dest = Destinations {}
+    evaluate_with_targets(e,p,mut dest)
+}
+
+fn evaluate_with_targets(e: ToolEvent, p: Policy, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let cmds = Vec.new<Command>()
     if e.command != "" {
         cmds = try {
@@ -379,7 +400,7 @@ pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.
             }
         } catch { Invalid {} => return deny("syntax","Unresolved shell syntax. Check quoting and submit one complete command.") }
     } else if e.file_path == "" { return deny("event","empty event") }
-    let result = decide(e,p,cmds)
+    let result = decide(e,p,cmds,mut dest)
     result.commands = move cmds
     result
 }

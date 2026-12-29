@@ -36,7 +36,10 @@ fn scoped_glob(pattern: str) -> bool {
 }
 
 fn validate_exemption(r: Rule) fails { Invalid } {
-    if r.allow_secret_globs.is_empty() { return }
+    if r.allow_secret_globs.is_empty() {
+        if r.require_exec_outside_cwd || r.match_exec_sha256 != "" { fail Invalid {} }
+        return
+    }
     if r.action != "allow" || (r.exec == "" && r.cmd == "") { fail Invalid {} }
     for target in [r.exec.clone(),r.cmd.clone()] {
         if target != "" && restricted_reader(base_name(target)) { fail Invalid {} }
@@ -78,6 +81,9 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             r.unless_exec_globs = strings(entry.value)?
         } else if k == "match_write_targets" {
             r.match_write_targets = strings(entry.value)?
+        } else if k == "require_exec_outside_cwd" {
+            let .Bool { v } = entry.value else { fail Invalid {} }
+            r.require_exec_outside_cwd = v
         } else if k == "deny_if_env_equals" {
             r.deny_if_env_equals = env_pair(entry.value)?
         } else {
@@ -92,6 +98,12 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
                     (v.starts_with("~") && !v.starts_with("~/")) { fail Invalid {} }
                 r.exec = move v
             }
+            else if k == "match_exec_sha256" {
+                if v.len() != 64 { fail Invalid {} }
+                for i in 0..64 { if digit(v.byte(i)) > 15 { fail Invalid {} } }
+                r.match_exec_sha256 = lower_ascii(v)
+            }
+            else if k == "deny_if_dir_nonempty" { r.deny_if_dir_nonempty = move v }
             else if k == "match_arg" { r.arg = move v }
             else if k == "require_file" { r.require_file = move v }
             else if k == "deny_if_file_exists" { r.deny_if_file_exists = move v }
@@ -120,6 +132,7 @@ fn escalation(value: toml.Value) -> Escalation fails { Invalid } {
             has_tools = true
             if !items.is_empty() { r.tools = strings(entry.value)? }
         } else if k == "match_path_globs" { r.paths = strings(entry.value)? }
+        else if k == "match_write_targets" { r.match_write_targets = strings(entry.value)? }
         else if k == "match_commands" { r.commands = strings(entry.value)? }
         else if k == "match_substrings" { r.substrings = strings(entry.value)? }
         else if k == "if_file_exists" { r.file = scalar(entry.value)? }
@@ -130,7 +143,7 @@ fn escalation(value: toml.Value) -> Escalation fails { Invalid } {
         } else if k == "if_env_equals" { r.equals = env_pair(entry.value)? }
         else { fail Invalid {} }
     }
-    if r.name == "" || (!r.always && !has_tools && r.paths.is_empty() &&
+    if r.name == "" || (!r.always && !has_tools && r.paths.is_empty() && r.match_write_targets.is_empty() &&
         r.commands.is_empty() && r.substrings.is_empty() && r.file == "" && r.dir == "" &&
         r.env == "" && r.equals.is_empty()) { fail Invalid {} }
     r

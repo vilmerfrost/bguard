@@ -1,4 +1,4 @@
-# bguard maintenance v3.2.0
+# bguard maintenance v3.2.1
 
 Build with Blood 0.0.26. Check `bguard --version`, `bguard explain --help` and `bguard explain --cmd 'git status' --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
@@ -28,6 +28,12 @@ Extract nested commands, wrappers, shell heredocs, redirects and literal assignm
 
 Keep `match_exec` anchored to the event directory or HOME. Only a matching, active allow rule for a trusted command can exempt a positional path or `--flag=path`. Reject symlinks and hardlinks in exempt paths. Never apply the exemption to the executable, wrapper arguments, assignments, file events or redirects. Keep the paired cases in `src/exempt_cases.blood`.
 
+Treat empty profile fields and quoted hashes as data. Require a closed header starting on line one and one plain off status. Accept matching provider aliases and reject conflicting values or repeated keys. Inspect the inner command of `bcomp run`, preserve `bgit` subcommands after global flags and always reject `bgit --no-fence`.
+
+Share resolved write targets across rules and escalation. Test `deny_if_dir_nonempty` with hidden entries. Require a real, explicit executable for `match_exec_sha256` or `require_exec_outside_cwd`. Never grant a secret exemption on a failed check.
+
+Set `BGUARD_DISPATCHED=1` and the current `BGUARD_VERSION` in the child environment only. Keep `--audit` fail-closed. For `--audit-log`, append one private JSON line per deny or defer without command arguments or file contents. A logging failure must preserve the decision.
+
 Run the following commands directly from this checkout.
 
 ```sh
@@ -41,4 +47,4 @@ blood build --release -o ./bguard
 bsynth scan --repo . --json
 ```
 
-Require zero lint findings, 81/81 unit tests, 55/55 torture checks, 28/28 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, 3,163 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Check 45 verifies physical repo scope. Checks 46–52 run one release-binary dispatch matrix per provider, including exact wire output, routing and bypass. Checks 53–55 cover launcher options, write destinations and unproven repo scope. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.
+Require zero lint findings, 89/89 unit tests, 63/63 torture checks, 32/32 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, 3,163 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Check 45 verifies physical repo scope. Checks 46–52 run one release-binary dispatch matrix per provider, including exact wire output, routing and bypass. Checks 53–55 cover launcher options, write destinations and unproven repo scope. Checks 56–63 cover the profile, launcher and Git options, aliases, child environment, executable checks, write routing and audit log. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.

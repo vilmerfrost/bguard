@@ -223,6 +223,10 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
         }
         if !wrapper_name(name) || lookup_only(name,a,p + 1) { break }
         let start = p
+        if name == "bcomp" {
+            if p + 1 >= a.len() || a[p + 1] != "run" { break }
+            p += 1
+        }
         c.wrappers.push(name.clone())
         p += 1
         while p < a.len() {
@@ -251,13 +255,14 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
     // An ANSI-C escape can introduce spaces into a command word.
     if !c.argv.is_empty() && c.argv[0].contains(" ") {
         let parts = c.argv[0].split(" ")
-        if one(parts[0],["git","gh","rm","chmod","chown","rmdir","unlink"]) {
+        if one(parts[0],["git","bgit","gh","rm","chmod","chown","rmdir","unlink"]) {
             let args = Vec.new<str>()
             for w in parts { if w != "" { args.push(w.clone()) } }
             for j in 1..c.argv.len() { args.push(c.argv[j].clone()) }
             c.argv = move args
         }
     }
+    bgit_globals(mut c)
     out.push(c.clone())
     let program = package_program(c.argv)
     if program != "" {
