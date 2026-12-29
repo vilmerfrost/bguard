@@ -186,6 +186,10 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     let unregistered = unregistered_dispatch(std.path.join(dir.path(),"unregistered")) ?? false
     let guarded = guarded_dispatch(std.path.join(dir.path(),"guarded")) ?? false
     let explained = explain_scopes(std.path.join(dir.path(),"explained")) ?? false
+    let validation = validation_cases(dir.path()) ?? false
+    let reports = report_cases(dir.path()) ?? false
+    let simulation = simulation_cases(std.path.join(dir.path(),"simulation")) ?? false
+    let physical = physical_cases(std.path.join(dir.path(),"physical")) ?? false
     let inspection = inspection_cases(std.path.join(dir.path(),"inspection")) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
@@ -239,6 +243,28 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     results.push(inspection)
     names.push("explain CLI identity, inner denials and redaction")
     results.push(inspection_cli() ?? false)
+    names.push("parameter operands and substitutions")
+    results.push(expansion_cases())
+    names.push("compound delimiters and fenced bodies")
+    results.push(compound_cases())
+    names.push("canonical system targets")
+    results.push(critical_cases())
+    names.push("borrowed events and ignored JSON")
+    results.push(indexed_cases() ?? false)
+    names.push("selector and write glob parity")
+    results.push(segment_cases())
+    names.push("recursive writes at fixed prefixes")
+    results.push(prefix_cases())
+    names.push("physical file selectors and symlinked cwd")
+    results.push(physical)
+    names.push("policy diagnostics without values")
+    results.push(validation)
+    names.push("named policy case mismatches")
+    results.push(reports)
+    names.push("explain cwd, scope and compact trace")
+    results.push(simulation)
+    names.push("distinct check input errors")
+    results.push(input_cases() ?? false)
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

@@ -55,7 +55,7 @@ fn takes_value(name: str, flag: str) -> bool {
 // Preserve global options as inspected operands while exposing the actual
 // subcommand to argv and command-line selectors. Never discard --no-fence.
 fn bgit_globals(mut c: Command) {
-    if c.argv.is_empty() || base_name(c.argv[0]) != "bgit" { return }
+    if c.argv.is_empty() || folded_name(c.argv[0]) != "bgit" { return }
     let i: u64 = 1
     while i < c.argv.len() {
         if c.argv[i] == "--json" { i += 1 }
@@ -100,7 +100,8 @@ fn split_string(a: Vec<str>, at: u64) -> str {
         let literal = a[i].replace("'","'\\''")
         text.push(" '$literal'")
     }
-    text
+    // The split words re-enter env's own option parser.
+    "env $text"
 }
 
 // The first operand follows every option. "-c" only marks it as a program, so
@@ -164,8 +165,8 @@ fn package_target(name: str, a: Vec<str>, start: u64) -> u64 {
 // npm and its relatives pass "-c PROGRAM" to a shell.
 fn package_program(a: Vec<str>) -> str {
     if a.is_empty() { return "" }
-    let i: u64 = if a.len() > 1 && base_name(a[0]) == "corepack" { 1 } else { 0 }
-    let name = base_name(a[i])
+    let i: u64 = if a.len() > 1 && folded_name(a[0]) == "corepack" { 1 } else { 0 }
+    let name = folded_name(a[i])
     if !one(name,["npx","npm","pnpm","pnpx"]) { return "" }
     i += 1
     while i < a.len() {
@@ -185,7 +186,7 @@ fn package_program(a: Vec<str>) -> str {
 fn command_index(a: Vec<str>) -> u64 {
     let i: u64 = 0
     while i < a.len() {
-        let name = base_name(a[i])
+        let name = folded_name(a[i])
         let j = i
         if shell_name(name) {
             let program = false

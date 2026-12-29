@@ -103,7 +103,7 @@ fn code_cases() -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid, std.j
     true
 }
 
-fn direct_cases() -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { Invalid, std.Malformed, std.json.Bad } {
+fn direct_cases() -> bool needs { std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { Invalid, std.Malformed, std.json.Bad } {
     let o = options(["hook","--provider","claude"])?
     let p = policy_text("[[rules]]\nid='locked'\naction='deny'\nreason='Protected file'\ndeny_code='protected-path'")?
     let event = r#"{"tool_name":"Edit","tool_input":{"file_path":"index.txt"}}"#
@@ -111,8 +111,10 @@ fn direct_cases() -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sy
         let b = std.bytes.Bytes.new()
         b.push_str(event)
         if hook(o,p,b) != 0 { return false }
-        let m = object_fields(std.sys.Stdio.CaptureControl.stdout_text()?)?
-        let body = object_fields(pick(m,["hookSpecificOutput"])?)?
+        let m_text = std.sys.Stdio.CaptureControl.stdout_text()?
+        let m = object_fields(m_text)?
+        let body_text = pick(m,["hookSpecificOutput"])?.to_owned()
+        let body = object_fields(body_text)?
         if string_value(pick(body,["permissionDecision"])?)? != "deny" ||
            string_value(pick(body,["hookEventName"])?)? != "PreToolUse" ||
            string_value(pick(body,["permissionDecisionReason"])?)? != "protected-path - Protected file" { return false }
@@ -121,8 +123,9 @@ fn direct_cases() -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sy
         if std.sys.Stdio.CaptureControl.stderr_text()? != "" { return false }
         std.sys.Stdio.CaptureControl.clear_stdout()
         if hook(options(["check","--provider","claude"])?,p,b) != 2 { return false }
-        let diagnostic = object_fields(std.sys.Stdio.CaptureControl.stdout_text()?)?
-        string_value(pick(diagnostic,["deny_code"])?)? == "protected-path" && diagnostic.contains("hookSpecificOutput")
+        let diagnostic_text = std.sys.Stdio.CaptureControl.stdout_text()?
+        let diagnostic = object_fields(diagnostic_text)?
+        string_value(pick(diagnostic,["deny_code"])?)? == "protected-path" && diagnostic.spans.contains("hookSpecificOutput")
     }
 }
 
@@ -196,7 +199,8 @@ test "direct hook blocks bad policies, audit failures, malformed events and defe
                 assert run(o)? == 0
                 let raw = std.sys.Stdio.CaptureControl.stdout_text()?
                 let m = object_fields(raw)?
-                let body = object_fields(pick(m,["hookSpecificOutput"])?)?
+                let body_text = pick(m,["hookSpecificOutput"])?.to_owned()
+                let body = object_fields(body_text)?
                 assert string_value(pick(body,["permissionDecision"])?)? == "deny"
                 assert string_value(pick(body,["permissionDecisionReason"])?)?.starts_with("$which - ")
             }

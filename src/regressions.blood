@@ -141,9 +141,10 @@ test "hook passthrough preserves host approval" {
         assert allowed.rule == "local"
         assert response(allowed,"claude") == "{}" && response(allowed,"cursor") == "{}"
         let v = deny("blocked","private")
-        let m = object_fields(response(v,"cursor"))?
-        assert m.get("permission")? == "\"deny\""
-        assert m.contains("user_message") && m.contains("agent_message")
+        let raw = response(v,"cursor")
+        let m = object_fields(raw)?
+        assert pick(m,["permission"])? == "\"deny\""
+        assert m.spans.contains("user_message") && m.spans.contains("agent_message")
         assert response(v,"claude").contains("\"permissionDecision\":\"deny\"")
     }
 }

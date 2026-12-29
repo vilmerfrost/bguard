@@ -38,10 +38,15 @@ fn script_selector(r: Rule, base: str, c: Command, program: str) -> bool needs {
 }
 
 fn home_path(path: str) -> str needs { std.sys.Env } {
+    if !path.starts_with("~") && !path.starts_with("$") { return path.clone() }
+    expanded_home(path,std.sys.Env.var("HOME") ?? "")
+}
+
+fn expanded_home(path: str, home: str) -> str {
+    if !home.starts_with("/") { return path.clone() }
     for prefix in ["~",r#"$HOME"#,r#"${HOME}"#] {
         if path == prefix || path.starts_with("$prefix/") {
-            let home = std.sys.Env.var("HOME") ?? { return path.clone() }
-            if home.starts_with("/") { return "$home${path[prefix.len()..]}" }
+            return "$home${path[prefix.len()..]}"
         }
     }
     path.clone()
@@ -52,7 +57,7 @@ fn command_named(r: Rule, name: str) -> bool {
     r.match_cmds.contains(name) || (r.action != "allow" && r.match_cmds.contains(lower_ascii(name)))
 }
 
-fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, home: str) -> bool needs { std.sys.Fs } {
     if !r.match_raw_contains.is_empty() {
         let hit = for part in r.match_raw_contains { if e.command.contains(part) { break true } } else { false }
         if !hit { return false }
@@ -61,7 +66,7 @@ fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Targe
     if r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() &&
         r.match_args_globs.is_empty() && r.unless_args_any.is_empty() && r.unless_exec_globs.is_empty() &&
         r.match_write_targets.is_empty() { return true }
-    if !r.match_write_targets.is_empty() && !writes_to(r.match_write_targets,base,targets) { return false }
+    if !r.match_write_targets.is_empty() && !writes_to(r.match_write_targets,base,targets,home) { return false }
     let at = command_index(c.argv)
     if at >= c.argv.len() {
         return r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() && r.match_args_globs.is_empty()

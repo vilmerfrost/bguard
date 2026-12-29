@@ -232,7 +232,9 @@ fn layered_cli(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { 
     std.sys.Fs.make_dir_all(a)?
     std.sys.write_text("$a/90.toml","[[tests]]\ncmd='project-tool verify'\nexpect='allow'\nexpect_rule='project'")?
     let hook_args: Vec<str> = ["hook","--provider","claude","--policy-dir",a.clone(),"--policy-dir",b.clone()]
-    let missing = cli_fixture(hook_args,raw,"")?
+    // A policy error returns before hook reads stdin. Do not race a
+    // write against that early exit. Still require the exact policy denial.
+    let missing = cli_fixture(hook_args,"","")?
     if !successful(missing) || !missing.stdout.contains("policy - missing or invalid policy") { return false }
     std.sys.Fs.make_dir_all(b)?
     let rule = "[[rules]]\nid='project'\nmatch_cmd='project-tool'\nmatch_arg='verify'\naction='allow'"
@@ -247,11 +249,12 @@ fn layered_cli(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { 
             if mode == "replay" { args.push("--log"); args.push(log.clone()) }
             expected = "total=1 allow=1"
         } else { args.push("--provider"); args.push("claude") }
-        let output = cli_fixture(args,raw,"")?
+        let input: view str = if one(mode,["hook","dispatch","check"]) { raw[..] } else { "" }
+        let output = cli_fixture(args,input,"")?
         if !successful(output) || !output.stdout.starts_with(expected) { return false }
     }
     std.sys.write_text("$a/90.toml",rule)?
-    let duplicate = cli_fixture(hook_args,raw,"")?
+    let duplicate = cli_fixture(hook_args,"","")?
     successful(duplicate) && duplicate.stdout.contains("policy - missing or invalid policy")
 }
 

@@ -23,16 +23,16 @@ fn fixed_prefix(base: str, wanted: str) -> str {
     if fixed == base { "" } else { fixed }
 }
 
-fn writes_to(patterns: Vec<str>, base: str, targets: Vec<Target>) -> bool needs { std.sys.Env } {
+fn writes_to(patterns: Vec<str>, base: str, targets: Vec<Target>, home: str) -> bool {
     if targets.is_empty() { return false }
     for pattern in patterns {
-        let wanted = std.path.join(base,home_path(pattern))
+        let wanted = std.path.normalize(std.path.join(base,expanded_home(pattern,home)))
         let fixed = ""
         for t in targets {
-            if secret_glob(wanted,t.full) || (t.real != t.full && secret_glob(wanted,t.real)) { return true }
+            if path_glob(wanted,t.full) || (t.real != t.full && path_glob(wanted,t.real)) { return true }
             if !t.below { continue }
             if fixed == "" { fixed = fixed_prefix(base,wanted) }
-            if fixed != "" && (inside(t.full,fixed) || inside(t.real,fixed)) { return true }
+            if fixed != "" && (t.full == fixed || t.real == fixed || inside(t.full,fixed) || inside(t.real,fixed)) { return true }
         }
     }
     false
@@ -54,11 +54,11 @@ fn cluster_at(w: str, wanted: str, values: str) -> u64 {
 }
 
 // Resolve each written path once. Every rule then compares the same strings.
-fn write_targets(e: ToolEvent, base: str, c: Command) -> Vec<Target> needs { std.sys.Fs, std.sys.Env } {
+fn write_targets(e: ToolEvent, base: str, c: Command, file: Target) -> Vec<Target> needs { std.sys.Fs, std.sys.Env } {
     let out = Vec.new<Target>()
     if e.file_path != "" && one(e.tool_name,["Write","Edit","MultiEdit","NotebookEdit","write","edit","write_file","edit_file",
         "replace_file_content","write_to_file","WriteFile","EditFile","Create","ApplyPatch"]) {
-        add_target(base,"",e.file_path,false,mut out)
+        out.push(file.clone())
     }
     for path in c.writes { add_target(base,c.directory,path,false,mut out) }
     let at = command_index(c.argv)

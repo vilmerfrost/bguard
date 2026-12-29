@@ -1,6 +1,34 @@
 namespace bguard
 
-// Capture the host identity once, including for a long-lived check --stream.
+// A stream pins the image at startup. Single events only need the lookup
+// when their second literal word can be explain. The full parser, identity
+// and invocation checks below remain authoritative.
+fn inspection_image(cmd: str) -> Option<std.sys.FileId> needs { std.sys.Process, std.sys.Fs } {
+    let i: u64 = 0
+    spaces(cmd,mut i)
+    let quote: u8 = 0
+    let second = false
+    let key = "explain"
+    let pos: u64 = 0
+    while i < cmd.len() {
+        let b = cmd.byte(i)
+        if quote == 0 && (b == ' ' || b == 9) {
+            if second { break }
+            second = true
+            spaces(cmd,mut i)
+            continue
+        }
+        i += 1
+        if quote != 0 && quote == b { quote = 0; continue }
+        if quote == 0 && (b == 39 || b == '"') { quote = b; continue }
+        if second {
+            if pos >= key.len() || b != key.byte(pos) { return .None }
+            pos += 1
+        }
+    }
+    if pos == key.len() && i < cmd.len() { running_image() } else { .None }
+}
+
 // Neither argv[0] nor an event's cwd can identify the running program.
 fn running_image() -> Option<std.sys.FileId> needs { std.sys.Process, std.sys.Fs } {
     let path = if std.os.linux() { "/proc/self/exe" } else { std.sys.Process.self_path() ?? { return .None } }

@@ -56,15 +56,18 @@ fn fence() -> bsafe.fence.FencePolicy {
 
 // Check the user spelling before folding .., then check the link destination.
 // resolve keeps missing suffixes, so writes through directory links work too.
-fn safe_path(root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if path == "" { return true }
-    let policy = fence()
-    if !(bsafe.fence.check_path(policy,path) is .Allow) { return false }
+fn checked_path(policy: bsafe.fence.FencePolicy, root: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    if !(bsafe.fence.check_path(policy,path) is .Allow) { fail Invalid {} }
     let full = std.path.join(root,path)
     let real = std.sys.Fs.resolve(full) ?? std.path.normalize(full)
-    if real != full && !(bsafe.fence.check_path(policy,real) is .Allow) { return false }
-    let st = std.sys.Fs.stat(real) ?? { return true }
-    link_allowed(root,real,st)
+    if real != full && !(bsafe.fence.check_path(policy,real) is .Allow) { fail Invalid {} }
+    let st = std.sys.Fs.stat(real) ?? { return real }
+    if !link_allowed(root,real,st) { fail Invalid {} }
+    real
+}
+
+fn safe_path(policy: bsafe.fence.FencePolicy, root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    path == "" || (try checked_path(policy,root,path)).is_ok()
 }
 
 fn link_allowed(root: str, real: str, st: std.sys.Stat) -> bool needs { std.sys.Env } {
@@ -77,11 +80,9 @@ fn link_allowed(root: str, real: str, st: std.sys.Stat) -> bool needs { std.sys.
         real.starts_with("/opt/homebrew/") || real.starts_with("/nix/")
 }
 
-fn directory_path(root: str, dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+fn directory_path(policy: bsafe.fence.FencePolicy, root: str, dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     if dir == "" || dir == "." { return root.clone() }
-    if !safe_path(root,dir) { fail Invalid {} }
-    let full = std.path.join(root,dir)
-    std.sys.Fs.resolve(full) ?? std.path.normalize(full)
+    checked_path(policy,root,dir)?
 }
 
 fn operand(w: str) -> str {
@@ -93,33 +94,33 @@ fn operand(w: str) -> str {
 
 // Most words name nothing on disk. root is already physical, so one lookup of
 // a plain leaf replaces a readlink of every parent. Links take the full path.
-fn safe_word(root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if w == "" || w == "." || w == ".." || w.contains("/") { return safe_path(root,w) }
-    if !(bsafe.fence.check_path(fence(),w) is .Allow) { return false }
+fn safe_word(policy: bsafe.fence.FencePolicy, root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if w == "" || w == "." || w == ".." || w.contains("/") { return safe_path(policy,root,w) }
+    if !(bsafe.fence.check_path(policy,w) is .Allow) { return false }
     let full = std.path.join(root,w)
     let st = try { std.sys.Fs.stat(full)? } catch {
-        std.sys.IoError { kind, .. } => return kind is .NotFound || safe_path(root,w)
+        std.sys.IoError { kind, .. } => return kind is .NotFound || safe_path(policy,root,w)
     }
-    if st.kind is .Symlink { return safe_path(root,w) }
+    if st.kind is .Symlink { return safe_path(policy,root,w) }
     link_allowed(root,full,st)
 }
 
-fn safe_argument(root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if !safe_word(root,w) { return false }
+fn safe_argument(policy: bsafe.fence.FencePolicy, root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !safe_word(policy,root,w) { return false }
     let part = operand(w)
     if w.contains(":") {
-        for piece in w.split(":") { if !safe_path(root,operand(piece)) { return false } }
+        for piece in w.split(":") { if !safe_path(policy,root,operand(piece)) { return false } }
     }
-    if w != part && !safe_path(root,part) { return false }
+    if w != part && !safe_path(policy,root,part) { return false }
     if part.contains("=@") {
-        for piece in part.split("=@") { if !safe_path(root,piece) { return false } }
+        for piece in part.split("=@") { if !safe_path(policy,root,piece) { return false } }
     }
     if part.starts_with("~/") {
         let expanded = marker_path(part,root) ?? part.clone()
-        if !safe_path(root,expanded) { return false }
+        if !safe_path(policy,root,expanded) { return false }
     }
     if w.starts_with("-") && !w.starts_with("--") && w.len() > 2 && w.is_char_boundary(2) {
-        if !safe_path(root,operand(w[2..].clone())) { return false }
+        if !safe_path(policy,root,operand(w[2..].clone())) { return false }
     }
     true
 }
@@ -163,7 +164,7 @@ fn risky_push(a: Vec<str>, verb: u64) -> str {
     ""
 }
 
-fn git_command(a: Vec<str>, root: str) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+fn git_command(policy: bsafe.fence.FencePolicy, a: Vec<str>, root: str) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let dir = root.clone()
     let i: u64 = 1
     while i < a.len() {
@@ -179,13 +180,13 @@ fn git_command(a: Vec<str>, root: str) -> Verdict needs { std.sys.Fs, std.sys.En
         if w.starts_with("-C") {
             let path = w[2..].clone()
             if path == "" && i < a.len() { path = a[i].clone(); i += 1 }
-            dir = directory_path(dir,path) ?? { return deny("secret","Protected git directory. Use a non-sensitive path within the checkout.") }
-        } else if one(w,["-c","--config-env","--git-dir","--work-tree","--namespace","--super-prefix","--exec-path"]) && i < a.len() {
+            dir = directory_path(policy,dir,path) ?? { return deny("secret","Protected git directory. Use a non-sensitive path within the checkout.") }
+        } else if one(w,["-c","--config-env","--git-dir","--work-tree","--namespace","--super-prefix","--exec-path","--attr-source"]) && i < a.len() {
             i += 1
         }
     }
     if dir != root {
-        for w in a { if !safe_argument(dir,w) { return deny("secret","Protected git argument. Use a non-sensitive path within the checkout.") } }
+        for w in a { if !safe_argument(policy,dir,w) { return deny("secret","Protected git argument. Use a non-sensitive path within the checkout.") } }
     }
     Verdict {}
 }
@@ -206,19 +207,18 @@ fn gh_command(a: Vec<str>) -> Verdict {
 }
 
 fn critical(path: str, home: str) -> bool {
-    if one(path,["/","/*","~","~/*","/etc","/usr","/bin","/sbin","/System","/Library","/var","/boot","/home","/Users","/root"]) { return true }
+    if one(path,["/","/*","~","~/*","/etc","/private/etc","/private/var","/usr","/bin","/sbin","/System","/Library","/var","/boot","/home","/Users","/root"]) { return true }
     if home != "" && (path == home || path == "$home/*") { return true }
-    for prefix in ["/etc/","/usr/","/bin/","/sbin/","/System/"] {
+    for prefix in ["/etc/","/private/etc/","/usr/","/bin/","/sbin/","/System/"] {
         if path.starts_with(prefix) { return true }
     }
     false
 }
 
-fn destructive(name: str, a: Vec<str>, root: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn destructive(name: str, a: Vec<str>, root: str, home: str) -> bool needs { std.sys.Fs } {
     let permissions = one(name,["chmod","chown"])
     if !permissions && !one(name,["rm","unlink","rmdir"]) { return true }
     let recursive = a.contains("--recursive")
-    let home = std.sys.Env.var("HOME") ?? ""
     for w in a {
         if w.starts_with("-") && !w.starts_with("--") && w.contains("R") { recursive = true }
     }
@@ -244,28 +244,28 @@ fn protected_operand(where: str, value: str) -> Verdict {
     deny("secret", "$where$label is fenced or links to a protected file. Use a public example file or a managed reference.")
 }
 
-fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent, payload: Inspection) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+fn hard(policy: bsafe.fence.FencePolicy, c: Command, cwd: str, p: Policy, e: ToolEvent, dest: Destinations, targets: Vec<Target>) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
     if !a.is_empty() && lower_ascii(base_name(a[0])) == "bgit" && a.contains("--no-fence") {
         return deny("secret","bgit --no-fence disables the bsafe secret fence. Remove --no-fence and keep the fence enabled.")
     }
-    let root = directory_path(cwd,c.directory) ?? { return deny("secret","Protected shell directory. Use a non-sensitive path within the checkout.") }
+    let root = directory_path(policy,cwd,c.directory) ?? { return deny("secret","Protected shell directory. Use a non-sensitive path within the checkout.") }
     for w in c.wrapper_args {
-        if !safe_argument(root,w) { return protected_operand("Wrapper argument",w) }
+        if !safe_argument(policy,root,w) { return protected_operand("Wrapper argument",w) }
     }
     for target in c.redirects {
-        if !safe_argument(root,target) { return protected_operand("Redirection",target) }
+        if !safe_argument(policy,root,target) { return protected_operand("Redirection",target) }
     }
     for env in c.assignments {
-        if !safe_argument(root,env) { return protected_operand("Assignment",env) }
+        if !safe_argument(policy,root,env) { return protected_operand("Assignment",env) }
     }
     if a.is_empty() { return Verdict {} }
-    if !safe_argument(root,a[0]) { return protected_operand("Argument 1",a[0]) }
+    if !safe_argument(policy,root,a[0]) { return protected_operand("Argument 1",a[0]) }
     let name = lower_ascii(base_name(a[0]))
     for i in 1..a.len() {
-        if i == payload.cmd_at || i == payload.file_at { continue }
+        if i == dest.inspection.cmd_at || i == dest.inspection.file_at { continue }
         let w = a[i]
-        if !safe_argument(root,w) && (name == "bguard" || !exempt_argument(p,e,cwd,c,root,w)) {
+        if !safe_argument(policy,root,w) && (name == "bguard" || !exempt_argument(p,e,cwd,c,root,w,dest,targets)) {
             return protected_operand("Argument ${i + 1}",w)
         }
     }
@@ -275,14 +275,47 @@ fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent, payload: Inspection) -> V
             if destructive_program(alias) || one(alias,["git","gh"]) { name = alias.clone() }
         }
     }
-    if name == "git" { return git_command(a,root) }
+    if name == "git" { return git_command(policy,a,root) }
     if name == "gh" { return gh_command(a) }
-    if destructive_program(name) && destructive(name,a,root) { return deny("destructive","$name targets protected data or uses a destructive operation. Check the target and use a scoped, reversible change.") }
+    if destructive_program(name) && destructive(name,a,root,dest.home) { return deny("destructive","$name targets protected data or uses a destructive operation. Check the target and use a scoped, reversible change.") }
     Verdict {}
 }
 
+fn plain_segments(s: str) -> bool {
+    std.text.is_ascii(s) && !s.contains("\\") && !s.contains("//") && !s.contains("..") &&
+        !s.contains("/./") && !s.starts_with("./") && !s.ends_with("/.") && !s.ends_with("/") && s != "."
+}
+
 fn glob_matches(pattern: str, path: str) -> bool {
-    if path == "" { return false }
+    if path == "" || pattern == "" { return false }
+    // Fast path for ordinary segments. Leave Unicode folding, backslashes,
+    // dot components and embedded double stars to the pinned bsafe grammar.
+    if plain_segments(pattern) && plain_segments(path) {
+        let wanted = lower_ascii(pattern)
+        let actual = lower_ascii(path)
+        if !wanted.contains("/") && !wanted.contains("**") {
+            let at: u64 = 0
+            while at < actual.len() {
+                let end = std.text.find_byte_in(actual,at,actual.len(),'/')
+                if end > at && text_glob(wanted,actual[at..end]) { return true }
+                at = end + 1
+            }
+            return false
+        }
+        let start: u64 = if actual.starts_with("/") { 1 } else { 0 }
+        let first: u64 = if wanted.starts_with("/") { 1 } else { 0 }
+        let glob = wanted[first..]
+        if glob.contains("/") || glob == "**" {
+            let at: u64 = 0
+            while at < glob.len() {
+                let end = std.text.find_byte_in(glob,at,glob.len(),'/')
+                let part = glob[at..end]
+                if part.contains("**") && part != "**" { break }
+                if end == glob.len() { return segment_glob(glob,actual[start..],true) }
+                at = end + 1
+            }
+        }
+    }
     let p = bsafe.fence.FencePolicy { extra_deny_globs: [pattern.clone()] }
     // The pinned bsafe checks extra globs first. A built-in secret denial
     // must not count as a hit on an unrelated selector after an exemption.
@@ -316,23 +349,22 @@ fn triggered(r: Rule, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } fails 
 
 // base is the physical event directory and targets the paths c writes. Both
 // are resolved once for all rules.
-fn matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, resolved: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, dest: Destinations) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !r.tools.is_empty() && !r.tools.contains(e.tool_name) { return false }
     if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) {
         if r.action == "allow" || !c.wrappers.contains(r.cmd) { return false }
     }
-    if r.exec != "" && !exec_matches(r.exec,e,c) { return false }
-    if (r.match_exec_sha256 != "" || r.require_exec_outside_cwd) && !verified_exec(r,base,c) { return false }
+    if r.exec != "" && !exec_matches(r.exec,base,c,dest.fence_policy) { return false }
+    if (r.match_exec_sha256 != "" || r.require_exec_outside_cwd) && !verified_exec(r,base,c,dest.fence_policy) { return false }
     if r.arg != "" {
         if c.argv.len() < 2 { return false }
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
         if !found && (r.action == "allow" || !c.wrapper_args.contains(r.arg)) { return false }
     }
-    if !rich_matches(r,e,base,c,targets) { return false }
+    if !rich_matches(r,e,base,c,targets,dest.home) { return false }
     if r.globs.is_empty() { return true }
     for pattern in r.globs {
-        if glob_matches(pattern,e.file_path) || glob_matches(pattern,e.pattern) || glob_matches(pattern,resolved) { return true }
-        if e.file_path.starts_with("/") && e.cwd.starts_with("/") && glob_matches(pattern,std.path.relative(e.cwd,e.file_path)) { return true }
+        if file_matches(pattern,e,dest) || glob_matches(pattern,e.pattern) { return true }
         for w in c.argv { if glob_matches(pattern,operand(w)) { return true } }
         for w in c.assignments { if glob_matches(pattern,operand(w)) { return true } }
         for w in c.wrapper_args { if glob_matches(pattern,operand(w)) { return true } }
@@ -341,46 +373,54 @@ fn matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, r
     false
 }
 
+fn file_matches(pattern: str, e: ToolEvent, dest: Destinations) -> bool {
+    glob_matches(pattern,e.file_path) || glob_matches(pattern,dest.relative) ||
+        glob_matches(pattern,dest.resolved)
+}
+
 struct Destinations {
+    fence_policy: bsafe.fence.FencePolicy = fence(),
+    home: str = "", relative: str = "", resolved: str = "",
     base: str = "", written: Vec<Vec<Target>> = [],
     inspection: Inspection = Inspection {},
 }
 
 fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
-    if e.cwd.len() > 4096 || !(bsafe.fence.check_path(fence(),e.cwd) is .Allow) { return deny("cwd","unsafe working directory") }
+    let policy = dest.fence_policy
+    if e.cwd.len() > 4096 || !(bsafe.fence.check_path(policy,e.cwd) is .Allow) { return deny("cwd","unsafe working directory") }
     let root = try { std.sys.Fs.resolve(e.cwd)? } catch { std.sys.IoError { .. } => return deny("cwd","unresolved working directory") }
-    if !(bsafe.fence.check_path(fence(),root) is .Allow) { return deny("cwd","unsafe working directory") }
-    let file = marker_path(e.file_path,root) ?? e.file_path.clone()
-    if (e.file_path != "" && !safe_path(root,file)) || (e.pattern != "" && !safe_path(file,e.pattern)) { return protected_operand("File or link",e.file_path) }
-    if cmds.len() == 1 { dest.inspection = explain_operands(cmds[0],root,p,e) }
-    for c in cmds {
-        let v = hard(c,root,p,e,dest.inspection)
-        if v.action == "deny" { return v }
-    }
-    // Inspect both spellings, including links leading to a not-yet-created leaf.
-    let resolved = ""
+    if !(bsafe.fence.check_path(policy,root) is .Allow) { return deny("cwd","unsafe working directory") }
+    dest.base = root.clone()
+    let file = Target { full: "", real: "", below: false }
     if e.file_path != "" {
-        for r in p.rules {
-            if !r.globs.is_empty() {
-                let path = std.sys.Fs.resolve(file) ?? std.path.normalize(file)
-                resolved = std.path.relative(root,path)
-                if resolved == e.file_path { resolved = "" }
-                break
-            }
-        }
-    }
+        let raw = std.path.join(root,expanded_home(e.file_path,dest.home))
+        file.full = std.path.normalize(raw)
+        file.real = checked_path(policy,root,raw) ?? { return protected_operand("File or link",e.file_path) }
+        if e.pattern != "" && !safe_path(policy,raw,e.pattern) { return protected_operand("File or link",e.file_path) }
+        dest.relative = if e.file_path.starts_with("/") && e.cwd.starts_with("/") {
+            std.path.relative(e.cwd,e.file_path)
+        } else { std.path.relative(root,file.full) }
+        dest.resolved = std.path.relative(root,file.real)
+        if dest.relative == e.file_path { dest.relative = "" }
+        if dest.resolved == e.file_path || dest.resolved == dest.relative { dest.resolved = "" }
+    } else if e.pattern != "" && !safe_path(policy,root,e.pattern) { return protected_operand("File or link",e.file_path) }
+    if cmds.len() == 1 { dest.inspection = explain_operands(cmds[0],root,p,e) }
     let watched = for r in p.rules { if !r.match_write_targets.is_empty() { break true } } else { false }
     if !watched {
         for r in p.escalations { if !r.match_write_targets.is_empty() { watched = true; break } }
     }
-    dest.base = root.clone()
-    for c in cmds { dest.written.push(if watched { write_targets(e,root,c) } else { [] }) }
-    if cmds.is_empty() { dest.written.push(if watched { write_targets(e,root,Command {}) } else { [] }) }
+    for c in cmds {
+        let targets: Vec<Target> = if watched { write_targets(e,root,c,file) } else { [] }
+        let v = hard(policy,c,root,p,e,dest,targets)
+        if v.action == "deny" { return v }
+        dest.written.push(move targets)
+    }
+    if cmds.is_empty() { dest.written.push(if watched { write_targets(e,root,Command {},file) } else { [] }) }
     let best = Verdict {}
     let selected = false
     for r in p.rules {
-        let hit = cmds.is_empty() && matches(r,e,root,Command {},dest.written[0],resolved)
-        for i in 0..cmds.len() { if matches(r,e,root,cmds[i],dest.written[i],resolved) { hit = true; break } }
+        let hit = cmds.is_empty() && matches(r,e,root,Command {},dest.written[0],dest)
+        for i in 0..cmds.len() { if matches(r,e,root,cmds[i],dest.written[i],dest) { hit = true; break } }
         if hit {
             let active = triggered(r,root) ?? { return deny("predicate","cannot inspect rule condition") }
             if !active { continue }
@@ -398,15 +438,16 @@ pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.
 }
 
 fn evaluate_with_targets(e: ToolEvent, p: Policy, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+    dest.home = std.sys.Env.var("HOME") ?? ""
     let cmds = Vec.new<Command>()
     if e.command != "" {
         cmds = try {
             if !e.command.contains("~") && !e.command.contains("$$") { parse_shell(e.command)? } else {
-                let vars = ShellVars { home: std.sys.Env.var("HOME") ?? "", tmp: std.sys.Env.var("TMPDIR") ?? "",
+                let vars = ShellVars { home: dest.home.clone(), tmp: std.sys.Env.var("TMPDIR") ?? "",
                     pwd: std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone(), user: std.sys.Env.var("USER") ?? "" }
                 parse_with_vars(e.command,mut vars)?
             }
-        } catch { Invalid {} => return deny("syntax","Unresolved shell syntax. Check quoting and submit one complete command.") }
+        } catch { Invalid { .. } => return deny("syntax","Unresolved shell syntax. Check quoting and submit one complete command.") }
     } else if e.file_path == "" { return deny("event","empty event") }
     let result = decide(e,p,cmds,mut dest)
     result.commands = move cmds

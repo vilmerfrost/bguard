@@ -13,7 +13,6 @@ pub struct Command {
     directory: str = "",
     operator: str = "",
     dynamic: bool = false,
-    needs_exec: bool = false,
 }
 
 fn peek(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
@@ -77,6 +76,7 @@ fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut alternativ
     if i == id && (digit(b) < 10 || b == '?' || b == '@' || b == '*' || b == 36 || b == '#' || b == '!') { i += 1 }
     let key = s[id..i].clone()
     let fallback = ""
+    let inspect_operand = false
     if braced {
         let at = i
         let level: u64 = 1
@@ -88,9 +88,16 @@ fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut alternativ
         if i >= s.len() { return s[start..i].clone() }
         let suffix = s[at..i].clone()
         i += 1
-        if suffix.starts_with(":-") || suffix.starts_with(":=") { fallback = suffix[2..].clone() }
-        else if suffix.starts_with("-") { fallback = suffix[1..].clone() }
-        else if suffix != "" { return s[start..i].clone() }
+        let op: u64 = if suffix.starts_with(":") { 1 } else { 0 }
+        let kind = peek(suffix,op)
+        if kind == '-' || kind == '=' || kind == '?' || kind == '+' {
+            inspect_operand = kind == '+' || (kind == '?' && (suffix.contains("$$") || suffix.contains("\x60")))
+            fallback = suffix[op + 1..].clone()
+        } else if suffix.contains("$$") || suffix.contains("\x60") {
+            // Pattern and replacement expressions can run substitutions too.
+            alternative = true
+            return suffix
+        } else if suffix != "" { return s[start..i].clone() }
     }
     let v = if vars.locals.lookup(key) is .Some(value) { value.clone() }
         else if key == "HOME" { vars.home.clone() }
@@ -98,7 +105,7 @@ fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut alternativ
         else if key == "PWD" { std.path.join(vars.pwd,directory) }
         else if key == "USER" { vars.user.clone() }
         else { "" }
-    if v != "" { return v }
+    if !inspect_operand && v != "" { return v }
     if fallback != "" { alternative = true; return fallback }
     s[start..i].clone()
 }
@@ -174,9 +181,15 @@ fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
                 let pos: u64 = 0
                 let arg = Command { directory: c.directory.clone(), depth: c.depth + 1 }
                 if arg.depth > 64 { fail Invalid {} }
-                let expanded = word(value,mut pos,mut arg,mut out,0,mut vars,false)?
-                buf.push_str(expanded)
-                if pos < value.len() { buf.push_str(value[pos..]) }
+                while pos < value.len() {
+                    if separator(value.byte(pos)) && !process_sub(value,pos) {
+                        buf.push_byte(value.byte(pos))
+                        pos += 1
+                    } else {
+                        buf.push_str(word(value,mut pos,mut arg,mut out,0,mut vars,false)?)
+                    }
+                }
+                if arg.dynamic { c.dynamic = true }
             } else { buf.push_str(value) }
             continue
         }
@@ -198,16 +211,25 @@ fn assignment(w: str) -> bool {
 
 fn base_name(w: str) -> str { std.path.file_name(w) ?? w.clone() }
 
+fn folded_name(w: str) -> str {
+    let name = base_name(w)
+    let folded = lower_ascii(name)
+    if folded == "" { name } else { folded }
+}
+
 fn shell_name(name: str) -> bool { one(name, ["sh","bash","zsh","dash","ksh"]) }
 
 fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars) -> str fails { Invalid } {
     let a = c.argv.clone()
     let p: u64 = 0
     while p < a.len() {
-        let name = base_name(a[p])
+        let name = folded_name(a[p])
         if shell_name(name) || name == "eval" {
             let at = shell_script(a,p + 1)
-            let script = if name == "eval" { std.text.join(a.slice(p + 1,a.len()), " ") }
+            let script = if name == "eval" {
+                let first = if p + 1 < a.len() && a[p + 1] == "--" { p + 2 } else { p + 1 }
+                std.text.join(a.slice(first,a.len()), " ")
+            }
                 else if at < a.len() { a[at].clone() } else { body.clone() }
             if script == "" { break }
             c.wrappers.push(name.clone())
@@ -298,5 +320,5 @@ fn redirect_at(s: str, i: u64) -> u64 {
 fn keyword(s: str, i: u64, key: str) -> bool {
     for j in 0..key.len() { if peek(s,i + j) != key.byte(j) { return false } }
     let b = peek(s,i + key.len())
-    b == 0 || b == ' ' || b == 9 || b == 10 || b == ';'
+    b == 0 || separator(b) || b == 96
 }

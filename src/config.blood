@@ -49,6 +49,28 @@ fn validate_exemption(r: Rule) fails { Invalid } {
     }
 }
 
+// Limit diagnostics to short schema names and plain basenames. Never
+// include the TOML parser message, an ID or a supplied value.
+fn diagnostic_label(name: str, file: bool) -> str {
+    if name.len() > 64 || name.starts_with(".") { return "" }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'a' && c <= 'z' || c == '_' { continue }
+        if file && (ident_byte(c,false) || c == '-' || c == '.') { continue }
+        return ""
+    }
+    " $name"
+}
+
+fn bad_key(key: str) -> Invalid {
+    Invalid { reason: "unknown or invalid policy key${diagnostic_label(key,false)}" }
+}
+
+fn file_error(file: str, reason: str) -> Invalid {
+    let detail = if reason == "" { "invalid rule, escalation or test" } else { reason.clone() }
+    Invalid { reason: "policy${diagnostic_label(base_name(file),true)} - $detail" }
+}
+
 fn rule(value: toml.Value) -> Rule fails { Invalid } {
     let .Table { entries } = value else { fail Invalid {} }
     let r = Rule {}
@@ -87,7 +109,7 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
         } else if k == "deny_if_env_equals" {
             r.deny_if_env_equals = env_pair(entry.value)?
         } else {
-            let v = scalar(entry.value)?
+            let v = scalar(entry.value) ?? { fail bad_key(k) }
             if k == "id" { r.id = move v }
             else if k == "action" { r.action = move v }
             else if k == "reason" { r.reason = move v }
@@ -108,10 +130,10 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             else if k == "require_file" { r.require_file = move v }
             else if k == "deny_if_file_exists" { r.deny_if_file_exists = move v }
             else if k == "require_env" && !v.contains("=") { r.require_env = move v }
-            else { fail Invalid {} }
+            else { fail bad_key(k) }
         }
     }
-    if r.id == "" || !one(r.action, ["allow","deny","defer"]) { fail Invalid {} }
+    if r.id == "" || !one(r.action, ["allow","deny","defer"]) { fail Invalid { reason: "rule needs an id and a valid action" } }
     validate_exemption(r)?
     if r.action != "allow" && r.deny_code == "" { r.deny_code = r.id.clone() }
     r
@@ -141,7 +163,7 @@ fn escalation(value: toml.Value) -> Escalation fails { Invalid } {
             r.env = scalar(entry.value)?
             if r.env.contains("=") { fail Invalid {} }
         } else if k == "if_env_equals" { r.equals = env_pair(entry.value)? }
-        else { fail Invalid {} }
+        else { fail bad_key(k) }
     }
     if r.name == "" || (!r.always && !has_tools && r.paths.is_empty() && r.match_write_targets.is_empty() &&
         r.commands.is_empty() && r.substrings.is_empty() && r.file == "" && r.dir == "" &&
@@ -156,9 +178,9 @@ fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
     let e = ToolEvent {}
     let tool = ""
     for entry in entries {
-        let v = scalar(entry.value)?
         let key = entry.key
-        if key == "name" { continue }
+        let v = scalar(entry.value) ?? { fail bad_key(key) }
+        if key == "name" { e.name = move v; continue }
         if key == "cmd" || key == "command" {
             if e.command != "" { fail Invalid {} }
             e.command = move v
@@ -171,7 +193,7 @@ fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
         } else if key == "tool" { tool = move v }
         else if key == "cwd" { e.cwd = move v }
         else if key == "expect_rule" { e.expect_rule = move v }
-        else { fail Invalid {} }
+        else { fail bad_key(key) }
     }
     if !one(e.expected, ["deny","allow","defer","escalate"]) || (e.command == "" && e.file_path == "") { fail Invalid {} }
     if tool != "" { set_tool(mut e,tool)? }
@@ -184,19 +206,23 @@ fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
 fn append_policy(mut p: Policy, mut ids: Set<str>, s: str) fails { Invalid } {
     p.loaded = true
     if s.len() > 1048576 { fail Invalid {} }
-    let doc = try { toml.parse(s)? } catch { _ => fail Invalid {} }
+    let doc = try { toml.parse(s)? } catch {
+        toml.Error { line, col, .. } => fail Invalid { reason: "invalid TOML at line $line, column $col" }
+    }
     let .Table { entries } = doc else { fail Invalid {} }
     for entry in entries {
-        let .Array { items } = entry.value else { fail Invalid {} }
-        if items.len() > 1024 || !one(entry.key, ["rules","rule","tests","test","escalate"]) { fail Invalid {} }
+        let .Array { items } = entry.value else { fail bad_key(entry.key) }
+        if items.len() > 1024 || !one(entry.key, ["rules","rule","tests","test","escalate"]) { fail bad_key(entry.key) }
         for item in items {
             if entry.key == "escalate" {
                 let r = escalation(item)?
-                if p.escalations.len() >= 1024 || !ids.insert(r.name.clone()) { fail Invalid {} }
+                if p.escalations.len() >= 1024 { fail Invalid { reason: "policy limit exceeded" } }
+                if !ids.insert(r.name.clone()) { fail Invalid { reason: "duplicate rule ID or escalation name" } }
                 p.escalations.push(move r)
             } else if entry.key == "rules" || entry.key == "rule" {
                 let r = rule(item)?
-                if p.rules.len() >= 1024 || !ids.insert(r.id.clone()) { fail Invalid {} }
+                if p.rules.len() >= 1024 { fail Invalid { reason: "policy limit exceeded" } }
+                if !ids.insert(r.id.clone()) { fail Invalid { reason: "duplicate rule ID or escalation name" } }
                 p.rules.push(move r)
             } else {
                 if p.cases.len() >= 1024 { fail Invalid {} }
@@ -219,10 +245,10 @@ fn load_policy(path: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
         let exists = try { std.sys.Fs.exists(file)? } catch { _ => fail Invalid {} }
         if !exists { return Policy {} }
     }
-    let st = std.sys.Fs.stat(file) ?? { fail Invalid {} }
-    if !(st.kind is .File) || st.len > 1048576 { fail Invalid {} }
+    let st = std.sys.Fs.stat(file) ?? { fail file_error(file,"cannot read policy file") }
+    if !(st.kind is .File) || st.len > 1048576 { fail file_error(file,"expected regular file up to 1 MiB") }
     let s = try { std.sys.Fs.read_text(file)? } catch { _ => fail Invalid {} }
-    policy_text(s)?
+    try { policy_text(s)? } catch { Invalid { reason } => fail file_error(file,reason) }
 }
 
 fn load_policies(path: str, dirs: Vec<str>) -> Policy needs { std.sys.Fs } fails { Invalid } {
@@ -236,13 +262,13 @@ fn load_policies(path: str, dirs: Vec<str>) -> Policy needs { std.sys.Fs } fails
 }
 
 fn append_directory(mut p: Policy, mut ids: Set<str>, dir: str) needs { std.sys.Fs } fails { Invalid } {
-    let st = std.sys.Fs.stat(dir) ?? { fail Invalid {} }
-    if !(st.kind is .Dir) { fail Invalid {} }
+    let st = std.sys.Fs.stat(dir) ?? { fail file_error(dir,"cannot read policy directory") }
+    if !(st.kind is .Dir) { fail file_error(dir,"expected a policy directory") }
     let listing = std.sys.Fs.list_lossless(dir) ?? { fail Invalid {} }
     if !listing.invalid.is_empty() { fail Invalid {} }
     let files = Vec.new<str>()
     for entry in listing.entries {
-        if entry.kind is .Symlink { fail Invalid {} }
+        if entry.kind is .Symlink { fail file_error(entry.name,"symlink in policy directory") }
         if entry.name.ends_with(".toml") {
             if !(entry.kind is .File) { fail Invalid {} }
             files.push(entry.name.clone())
@@ -255,6 +281,6 @@ fn append_directory(mut p: Policy, mut ids: Set<str>, dir: str) needs { std.sys.
     for name in files {
         let file = bsafe.pinned.read_file_safe(fence(),root,name,1048576) ?? { fail Invalid {} }
         let s = std.text.from_utf8(file.bytes) ?? { fail Invalid {} }
-        append_policy(mut p,mut ids,s)?
+        try { append_policy(mut p,mut ids,s)? } catch { Invalid { reason } => fail file_error(name,reason) }
     }
 }

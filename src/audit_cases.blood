@@ -21,17 +21,19 @@ action = "deny"
 match_cmd_globs = ["*deploy*.sh","infra/*.sh"]
 unless_exec_globs = ["infra/test/*.test.sh","infra/test/approve.sh"]"#)?
     let force = "git push --force"
-    let hidden: Vec<str> = ["bcomp run -- $force","bcomp run --verbatim --exact-context --force-compress env $force","bash -c -e '$force'","bash -c -- '$force'","bash -ceuo pipefail '$force'","bash -oe pipefail -c '$force'",
+    let hidden: Vec<str> = ["eval -- '$force'","env -S '-i $force'","env -S '-- $force'","/bin/SH -c '$force'",
+        "/usr/bin/ENV $force","git --attr-source HEAD push --force","COREPACK NPX -c '$force'","bcomp run -- $force","bcomp run --verbatim --exact-context --force-compress env $force","bash -c -e '$force'","bash -c -- '$force'","bash -ceuo pipefail '$force'","bash -oe pipefail -c '$force'",
         "sudo -Hu root $force","sudo -C 3 $force","sudo -EHu root $force","doas -u root $force","setsid $force","stdbuf -o0 $force",
         "env -iS '$force'","env -iu X $force","npx -c '$force'","npx --call='$force'","corepack npx -c '$force'","time { $force; }","time -o log $force",
         "coproc $force","coproc G { $force; }","function f { $force; }","xargs -0n 1 $force","xargs --delimiter x $force","exec -la x $force"]
     if !picks(Policy {},"git-push",hidden) { return false }
-    let tools: Vec<str> = ["env FOO=1 npx host deploy","npx --yes host@39.1.0 deploy","npx @scope/host","pnpm --filter web exec host","npm --prefix web exec host",
+    let tools: Vec<str> = ["NPX host","env FOO=1 npx host deploy","npx --yes host@39.1.0 deploy","npx @scope/host","pnpm --filter web exec host","npm --prefix web exec host",
         "yarn exec host","bun x host","pnpx host","corepack yarn dlx host","env -S 'host deploy'","env --split-string='host' deploy",
         "sh -c 'host delete -n x'","sudo host stop","HOST stop"]
     let scripts: Vec<str> = ["bash ./infra/deploy.sh","xargs -n1 ./infra/deploy.sh","bash -euo pipefail infra/deploy.sh","bash -p infra/deploy.sh",
         "bash -x -- infra/deploy.sh",". -- infra/start.sh","bash infra/test/../deploy.sh"]
-    let open: Vec<str> = ["npx serve --config custom.mjs","npx serve@5 --config=x","bash infra/test/approve.sh","bash infra/test/a.test.sh",
+    let open: Vec<str> = ["eval -- 'git status'","ENV -S '-i git status'","/bin/SH -c 'echo ok'","git --attr-source HEAD status",
+        "npx serve --config custom.mjs","npx serve@5 --config=x","bash infra/test/approve.sh","bash infra/test/a.test.sh",
         "command -v host","command -V serve","npm install host","npm run host","yarn install","cat infra/deploy.sh","echo 'host deploy'",
         "function build { npm run build; }; build","time -p make","bash -c 'echo ok' _ value"]
     picks(p,"tool",tools) && picks(p,"scripts",scripts) && picks(p,"default",open)
@@ -125,7 +127,7 @@ test "one lookup of a plain word keeps the link checks" {
         std.sys.Fs.symlink("client.pem","$root/link")?
         std.sys.Fs.symlink("plain","$root/fine")?
         std.sys.Fs.link_os(std.path.OsPath.from_str("$root/client.pem"),std.path.OsPath.from_str("$root/twin"))?
-        for word in ["plain","fine","missing","."] { assert safe_word(root,word) && safe_path(root,word) }
-        for word in ["client.pem","link","twin",".env"] { assert !safe_word(root,word) && !safe_path(root,word) }
+        for word in ["plain","fine","missing","."] { assert safe_word(fence(),root,word) && safe_path(fence(),root,word) }
+        for word in ["client.pem","link","twin",".env"] { assert !safe_word(fence(),root,word) && !safe_path(fence(),root,word) }
     }
 }

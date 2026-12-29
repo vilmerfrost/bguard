@@ -35,7 +35,7 @@ fn any_text(patterns: Vec<str>, value: str) -> bool {
     false
 }
 
-fn escalation_selectors(r: Escalation, e: ToolEvent, commands: Vec<Command>) -> bool needs { std.sys.Fs } fails { Invalid } {
+fn escalation_selectors(r: Escalation, e: ToolEvent, commands: Vec<Command>, dest: Destinations) -> bool {
     if !r.tools.is_empty() && !any_text(r.tools,e.tool_name) && !any_text(r.tools,e.qualified_tool) { return false }
     if !r.substrings.is_empty() {
         let found = for s in r.substrings { if e.command.contains(s) || e.file_path.contains(s) { break true } } else { false }
@@ -43,13 +43,8 @@ fn escalation_selectors(r: Escalation, e: ToolEvent, commands: Vec<Command>) -> 
     }
     if !r.paths.is_empty() {
         if e.file_path == "" { return false }
-        let rel = std.path.normalize(e.file_path)
-        if rel.starts_with("/") {
-            let base = if e.cwd.starts_with("/") { e.cwd.clone() } else { std.sys.Fs.resolve(e.cwd) ?? { fail Invalid {} } }
-            rel = std.path.relative(base,rel)
-        }
         let found = for pattern in r.paths {
-            if glob_matches(pattern,e.file_path) || glob_matches(pattern,rel) { break true }
+            if file_matches(pattern,e,dest) { break true }
         } else { false }
         if !found { return false }
     }
@@ -85,10 +80,10 @@ fn marker_matches(path: str, directory: bool) -> bool needs { std.sys.Fs } fails
 
 fn escalation_matches(r: Escalation, e: ToolEvent, commands: Vec<Command>, dest: Destinations) -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     if r.always { return true }
-    if !escalation_selectors(r,e,commands)? { return false }
+    if !escalation_selectors(r,e,commands,dest) { return false }
     if !r.match_write_targets.is_empty() {
         let hit = for targets in dest.written {
-            if writes_to(r.match_write_targets,dest.base,targets) { break true }
+            if writes_to(r.match_write_targets,dest.base,targets,dest.home) { break true }
         } else { false }
         if !hit { return false }
     }

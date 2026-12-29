@@ -1,4 +1,4 @@
-# bguard v3.2.4 — Zero-Friction Hard-Denylist
+# bguard v3.2.5 — Zero-Friction Hard-Denylist
 # All seven providers allow ordinary commands by default. These local rules add restrictions.
 
 [[rules]]
@@ -35,6 +35,7 @@ match_exec = "infra/test/approve.sh"
 allow_secret_globs = ["keys/app-login.key", "~/.config/tool/keys/login.key"]
 
 [[tests]]
+name = "trusted login argument"
 tool = "Bash"
 cmd = "./infra/test/approve.sh keys/app-login.key"
 expect = "allow"
