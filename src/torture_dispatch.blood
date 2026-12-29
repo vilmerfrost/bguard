@@ -223,6 +223,7 @@ fn explain_scopes(base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails
         let plain = std.sys.Process.run_status(cmd)?
         let active = scope == "scope_on" || scope == "scope_unresolved"
         if !successful(plain) || !plain.stdout.contains("scope: $scope\n") || !plain.stdout.contains("escalate=$active ") { return false }
+        if !active && (!plain.stdout.contains("policy: skipped (built-in blocks only)") || plain.stdout.contains("no policy loaded")) { return false }
         cmd.args.push("--json")
         let json = std.sys.Process.run_status(cmd)?
         if !successful(json) || !json.stdout.contains("\"scope\":\"$scope\"") ||

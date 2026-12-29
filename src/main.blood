@@ -300,7 +300,7 @@ fn dispatch_response(o: Options, e: ToolEvent, v: Verdict) -> u8 needs { std.os.
 }
 
 fn dispatch_env() -> Vec<str> needs { std.sys.Env } fails { Invalid } {
-    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.2.3"]
+    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.2.4"]
     for entry in std.sys.Env.vars_bytes() {
         let key = entry.key.to_str() ?? { fail Invalid {} }
         if one(key,["BGUARD_DISPATCHED","BGUARD_VERSION","BLOOD_PROFILE_STATS_FD","BLOOD_PROFILE_ALLOC_SITES","BLOOD_PROFILE_STATS_PPID"]) { continue }
@@ -379,10 +379,13 @@ fn run(o: Options) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, st
             let encoded = std.json.encode(v)
             "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},\"scope\":\"${p.scope}\",${encoded[1..]}"
         } else {
+            let builtins_only = v.action == "allow" && !p.loaded && !p.off
+            let note = if builtins_only { " (built-in firewall only, no policy loaded)" } else { "" }
             let policy_info = if p.off { "skipped (built-in blocks only)" }
                 else if p.loaded { "loaded (${p.rules.len()} rules, ${p.escalations.len()} escalations)" }
+                else if builtins_only { "none (pass --policy FILE or --policy-dir DIR)" }
                 else { "none (built-in defaults only, pass --policy-dir DIR)" }
-            "${v.action} [${v.rule}] ${v.reason}\nscope: ${p.scope}\npolicy: $policy_info\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.json.encode(v.commands)}"
+            "${v.action} [${v.rule}] ${v.reason}$note\nscope: ${p.scope}\npolicy: $policy_info\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.json.encode(v.commands)}"
         }
         std.sys.Stdio.write_out("$line\n")?
         return if v.action == "allow" { 0 } else { 2 }
@@ -400,7 +403,7 @@ fn is_help_request(a: Vec<str>) -> bool {
 }
 
 fn usage_text() -> str {
-    r#"Use this instead of running a command to test whether policy allows it (bguard 3.2.3).
+    r#"Use this instead of running a command to test whether policy allows it (bguard 3.2.4).
   bguard explain --cmd 'git status' --json
   printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard check --provider claude --json
   bguard test-policy example.toml --json
@@ -425,6 +428,7 @@ By default only registered off profiles skip policy and escalation. Opt in to
 include scratch directories and unregistered checkouts. Group A always applies.
 An active or unresolved cwd or project, or an environment override, keeps policy active.
 Explain reports scope_on, scope_off, scope_unregistered or scope_unresolved.
+When explain says "no policy loaded", only Group A ran. Pass --policy FILE or --policy-dir DIR to check local rules.
 
 Group A blocks secret access, forced or deleting pushes, gh credential operations,
 admin merges and catastrophic filesystem commands. Everything else is allowed by default
@@ -569,7 +573,7 @@ priv fn run_counted(a: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 {
     provide { CountStdout(total) } {
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 3.2.3\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 3.2.4\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {

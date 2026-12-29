@@ -90,6 +90,54 @@ test "CLI rejects missing and repeated switches" {
     assert (try options(["check","--polciy","rules.toml"])).is_err()
 }
 
+test "explain labels only built-in allows when no policy was loaded" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("explain")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = dir.join("rules.toml")?
+        std.sys.write_text(file,"[[rules]]\nid='other'\nmatch_cmd='other'\naction='deny'\n")?
+        let o = Options { mode: "explain", cmd: "git status" }
+        for source in ["none","file","directory"] {
+            o.policy = if source == "file" { file.clone() } else { "" }
+            if source == "directory" { o.policy_dirs.push(dir.path().clone()) }
+            let loaded = source != "none"
+            o.json = false
+            provide { std.sys.Stdio.Capture } {
+                assert run(o)? == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                if loaded {
+                    assert out.starts_with("allow [default] no denial matched\nscope: scope_on\npolicy: loaded (1 rules, 0 escalations)\n")
+                    assert !out.contains("no policy loaded")
+                } else {
+                    assert out.starts_with("allow [default] no denial matched (built-in firewall only, no policy loaded)\n")
+                    assert out.contains("pass --policy FILE or --policy-dir DIR")
+                }
+                assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            }
+            o.json = true
+            provide { std.sys.Stdio.Capture } {
+                assert run(o)? == 0
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.starts_with("{\"policy_loaded\":$loaded,\"scope_off\":false,\"scope\":\"scope_on\",\"action\":\"allow\",")
+                assert !out.contains("no policy loaded")
+            }
+        }
+    }
+}
+
+test "hook and dispatch keep native allow output without policy" {
+    provide { std.sys.Host, std.os.Libc } {
+        for mode in ["hook","dispatch"] {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed_text(r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#)
+                assert run(Options { mode: mode.clone(), provider: "claude" })? == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+                assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            }
+        }
+    }
+}
+
 test "provider parity and redacted hook output" {
     provide { std.sys.Host } {
         assert parity()
