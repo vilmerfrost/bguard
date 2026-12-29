@@ -134,3 +134,106 @@ fn dispatch_diagnostics(root: str) -> bool needs { std.sys.Fs, std.sys.Process }
     }
     true
 }
+
+fn scope_event(path: str, cmd: str) -> str {
+    "{\"cwd\":${std.json.encode(path)},\"command\":${std.json.encode(cmd)}}"
+}
+
+fn unregistered_dispatch(base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let state = "$base/state"
+    let active = scope_fixture(base,"demo")?
+    std.sys.write_text("$state/demo/profile.md","---\nstatus: on\n---")?
+    std.sys.write_text("$state/demo/bguard.d/block.toml","[[rules]]\nid='local'\naction='deny'")?
+    let scratch = "$base/scratch"
+    let repo = "$base/repo"
+    let sibling = "$base/other/demo"
+    std.sys.Fs.make_dir_all(scratch)?
+    std.sys.Fs.make_dir_all("$repo/.git")?
+    std.sys.Fs.make_dir_all("$sibling/.git")?
+    let marker = "$base/child"
+    let policy = "$base/route.toml"
+    std.sys.write_text(policy,"[[escalate]]\nname='all'\nalways=true")?
+    let args: Vec<str> = ["dispatch","--provider","claude","--repo-state-dir",state.clone(),"--policy",policy.clone(),
+        "--escalate-cmd","/usr/bin/tee","--escalate-arg",marker.clone(),"--off-when-unregistered"]
+    for path in [scratch.clone(),repo.clone(),sibling.clone()] {
+        let out = cli_fixture(args,scope_event(path,"git status"),active)?
+        if !successful(out) || out.stdout != "{}\n" { return false }
+        for item in [("cat .env","secret"),("git push --force","git-push")] {
+            if !blocked(cli_fixture(args,scope_event(path,item.0),active)?,item.1) { return false }
+        }
+        if std.sys.Fs.exists(marker)? { return false }
+    }
+    args.push("--policy-dir")
+    args.push("$base/nonexistent")
+    if cli_fixture(args,scope_event(scratch,"git status"),active)?.stdout != "{}\n" { return false }
+    !std.sys.Fs.exists(marker)?
+}
+
+fn guarded_dispatch(base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let active = scope_fixture(base,"active")?
+    let state = "$base/state"
+    let profile = "$state/active/profile.md"
+    std.sys.write_text(profile,"---\nstatus: on\n---")?
+    let scratch = "$base/scratch"
+    std.sys.Fs.make_dir_all(scratch)?
+    let policy = "$base/route.toml"
+    std.sys.write_text(policy,"[[escalate]]\nname='all'\nalways=true")?
+    let args: Vec<str> = ["dispatch","--provider","claude","--repo-state-dir",state.clone(),"--policy",policy.clone(),
+        "--escalate-cmd","/bin/cat"]
+    let raw = scope_event(scratch,"git status")
+    if cli_fixture(args,raw,active)?.stdout != raw { return false }
+    args.push("--off-when-unregistered")
+    let session = args.clone()
+    session.push("--project-env")
+    session.push("HOME")
+    if cli_fixture(session,raw,active)?.stdout != raw { return false }
+    let strict = args.clone()
+    strict.push("--ignore-off-if-env")
+    strict.push("GUARD_MODE=strict")
+    if cli_fixture(strict,raw,active)?.stdout != raw { return false }
+    std.sys.write_text(profile,"---\nstatus: off\n")?
+    if cli_fixture(session,raw,active)?.stdout != raw { return false }
+    let linked = "$base/linked"
+    let gitdir = "$active/.git/worktrees/linked"
+    std.sys.Fs.make_dir_all(gitdir)?
+    std.sys.Fs.make_dir_all(linked)?
+    std.sys.write_text("$linked/.git","gitdir: $gitdir\n")?
+    std.sys.write_text("$gitdir/gitdir","$active/.git\n")?
+    for event in [scope_event(linked,"git status"),scope_event(active,"git status"),"{\"command\":\"git status\"}"] {
+        let out = cli_fixture(args,event,scratch)?
+        if !successful(out) || out.stdout != event { return false }
+    }
+    std.sys.write_text(profile,"---\nstatus: off\n---")?
+    if cli_fixture(session,raw,active)?.stdout != "{}\n" { return false }
+    std.sys.write_text("$state/active/repo-path","../active")?
+    cli_fixture(session,raw,active)?.stdout == raw
+}
+
+fn explain_scopes(base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let repo = scope_fixture(base,"demo")?
+    let policy = "$base/route.toml"
+    std.sys.write_text(policy,"[[escalate]]\nname='all'\nalways=true")?
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.timeout_ns = 10000000000
+    for scope in ["scope_off","scope_on","scope_unresolved","scope_unregistered"] {
+        cmd.cwd = if scope == "scope_unregistered" { base.clone() } else { repo.clone() }
+        if scope == "scope_on" { std.sys.write_text("$base/state/demo/profile.md","---\nstatus: on\n---")? }
+        if scope == "scope_unresolved" { std.sys.write_text("$base/state/demo/profile.md","---\nstatus: off")? }
+        cmd.args = ["explain","--cmd","git status","--repo-state-dir","$base/state","--off-when-unregistered","--policy",policy.clone()]
+        let plain = std.sys.Process.run_status(cmd)?
+        let active = scope == "scope_on" || scope == "scope_unresolved"
+        if !successful(plain) || !plain.stdout.contains("scope: $scope\n") || !plain.stdout.contains("escalate=$active ") { return false }
+        cmd.args.push("--json")
+        let json = std.sys.Process.run_status(cmd)?
+        if !successful(json) || !json.stdout.contains("\"scope\":\"$scope\"") ||
+            !json.stdout.contains("\"policy_loaded\":$active") || !json.stdout.contains("\"escalate\":$active") { return false }
+    }
+    for prefix in ["dispatch --provider claude","explain --cmd ls"] {
+        for suffix in [""," --repo-state-dir state --off-when-unregistered"] {
+            let out = cli_fixture("$prefix --off-when-unregistered$suffix".split(" "),"",base)?
+            let reason = if suffix == "" { "--off-when-unregistered needs --repo-state-dir" } else { "repeated flag --off-when-unregistered" }
+            if out.status != (std.sys.Exit.Code { code: 2 }) || !(out.stdout.contains(reason) || out.stderr.contains(reason)) { return false }
+        }
+    }
+    true
+}

@@ -7,7 +7,7 @@ pub struct ToolEvent {
     tool_name: str = "shell",
     command: str = "",
     file_path: str = "", pattern: str = "",
-    cwd: str = ".",
+    cwd: str = ".", cwd_supplied: bool = false,
     args_json: str = "{}",
     expected: str = "", expect_rule: str = "", qualified_tool: str = "",
 }
@@ -125,6 +125,7 @@ fn envelope(raw: str, mut e: ToolEvent, depth: u64) fails { Invalid, std.json.Ba
     if cwd != "" {
         if e.cwd != "." && e.cwd != cwd { fail Invalid {} }
         e.cwd = cwd.clone()
+        e.cwd_supplied = true
     }
     if depth == 0 {
         e.expected = string_value(pick(m, ["expected","expected_action","expected_verdict"])?)?

@@ -12,12 +12,12 @@ fn scope_fixture(base: str, name: str) -> str needs { std.sys.Fs } fails { std.s
 }
 
 test "scope requires a single closed status mapping" {
-    assert profile_off("---\n# test\nstatus: off  # quiet\n---\nnotes")
+    assert profile_scope("---\n# test\nstatus: off  # quiet\n---\nnotes") is .Off
     for s in ["","status: off","---\nstatus: off","---\nstatus: off\nstatus: on\n---",
         "---\nstatus: off#bad\n---","---\n status: off\n---","---\nstatus: off\nbroken\n---",
         "---\nstatus: off\nkey: [\n---","---\nstatus: on\n---\nstatus: off",
         "  ---\nstatus: off\n---","---\nstatus: off\nother: \"bad\"text\"\n---"] {
-        assert !profile_off(s)
+        assert !(profile_scope(s) is .Off)
     }
 }
 
@@ -32,7 +32,7 @@ fn scope_cases(base: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, 
     std.sys.Fs.make_dir_all(gitdir)?
     std.sys.Fs.make_dir_all(linked)?
     std.sys.Fs.symlink(repo,"$base/alias")?
-    if main_repo("$base/alias/sub")? != root || !registered_off(state,root) { return false }
+    if main_repo("$base/alias/sub")? != root || !(repo_scope(state,root).status is .Off) { return false }
     std.sys.write_text("$linked/.git","gitdir: ../code/demo/.git/worktrees/linked\n")?
     if (try main_repo(linked)).is_ok() { return false }
     std.sys.write_text("$gitdir/gitdir","$other/.git\n")?
@@ -41,23 +41,23 @@ fn scope_cases(base: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, 
     if main_repo(linked)? != root { return false }
     for saved in ["../code/demo",other.clone(),"$repo/missing"] {
         std.sys.write_text("$record/repo-path",saved)?
-        if registered_off(state,root) { return false }
+        if (repo_scope(state,root).status is .Off) { return false }
     }
     std.sys.write_text("$record/repo-path","$base/alias")?
     let o = options(["dispatch","--provider","generic","--repo-state-dir",state.clone(),
         "--project-env","PROJECT_ROOT","--ignore-off-if-env","FIRST=1","--ignore-off-if-env","STRICT=1"])?
     provide { std.sys.Env.Test } {
-        if !bypass(o,root) { return false }
+        if !scoped_policy(o,root)?.off { return false }
         std.sys.Env.TestControl.set("PROJECT_ROOT","$base/missing")
-        if bypass(o,root) { return false }
+        if scoped_policy(o,root)?.off { return false }
         std.sys.Env.TestControl.set("PROJECT_ROOT",other)
-        if !bypass(o,root) { return false }
+        if !scoped_policy(o,root)?.off { return false }
         std.sys.write_text("$state/other/profile.md","---\nstatus: on\n---\n")?
-        if bypass(o,root) { return false }
+        if scoped_policy(o,root)?.off { return false }
         std.sys.Env.TestControl.set("PROJECT_ROOT",linked)
-        if !bypass(o,root) { return false }
+        if !scoped_policy(o,root)?.off { return false }
         std.sys.Env.TestControl.set("STRICT","1")
-        !bypass(o,root)
+        !scoped_policy(o,root)?.off
     }
 }
 
@@ -110,5 +110,117 @@ test "scope skips invalid policy only when off and appends local rules last" {
         assert active.rules[0].id == "first" && active.rules[1].id == "global" && active.rules[2].id == "local"
         std.sys.write_text("$local/local.toml","[[rules]]\nid='global'\naction='allow'")?
         assert (try scoped_policy(o,repo)).is_err()
+    }
+}
+
+test "scope distinguishes active profiles from damaged headers" {
+    for s in ["---\n---","---\nname: demo\n---","---\nstatus: on # active\n---"] {
+        assert profile_scope(s) is .On
+    }
+    for s in ["","---\nstatus: off","---\nstatus: on\nbad\n---","---\nstatus: invalid\n---",
+        "---\nstatus:\n---","---\nstatus: off\nstatus: off\n---"] {
+        assert profile_scope(s) is .Unresolved
+    }
+}
+
+test "scope opt in requires a state directory and accepts the flag once" {
+    for prefix in ["dispatch --provider generic","explain --cmd ls"] {
+        let missing = "$prefix --off-when-unregistered".split(" ")
+        assert (try options(missing)).is_err()
+        assert usage_reason(missing) == "--off-when-unregistered needs --repo-state-dir"
+        let args = "$prefix --off-when-unregistered --repo-state-dir state".split(" ")
+        assert options(args)?.off_when_unregistered
+        args.push("--off-when-unregistered")
+        assert (try options(args)).is_err()
+        assert usage_reason(args) == "repeated flag --off-when-unregistered"
+    }
+    for prefix in ["hook --provider generic","test-policy","check","replay --log events"] {
+        assert (try options("$prefix --repo-state-dir state --off-when-unregistered".split(" "))).is_err()
+    }
+}
+
+test "scope separates absent metadata from invalid paths and unreadable profiles" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scope-record")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let state = "$base/state"
+        let repo = scope_fixture(base,"demo")?
+        let pointer = "$state/demo/repo-path"
+        let profile = "$state/demo/profile.md"
+        for path in ["","$base/absent",profile.clone()] { assert repo_scope(state,path).status is .Unresolved }
+        std.sys.Fs.remove(pointer)?
+        assert repo_scope(state,repo).status is .Unregistered
+        std.sys.Fs.remove(profile)?
+        assert repo_scope(state,repo).status is .Unregistered
+        for path in ["","../demo","$base/absent",base.clone(),"$repo\nextra"] {
+            std.sys.write_text(pointer,path)?
+            assert repo_scope(state,repo).status is .Unresolved
+        }
+        std.sys.write_text(pointer,repo)?
+        assert repo_scope(state,repo).status is .Unregistered
+        std.sys.Fs.symlink("missing",profile)?
+        assert repo_scope(state,repo).status is .Unresolved
+    }
+}
+
+test "scope combines the cwd and project in both modes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scope-pair")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let state = "$base/state"
+        let active = scope_fixture(base,"active")?
+        let paused = scope_fixture(base,"paused")?
+        std.sys.write_text("$state/active/profile.md","---\nname: active\n---")?
+        let paths = [active.clone(),paused.clone(),base.clone(),"$base/missing"]
+        let o = Options { mode: "dispatch", state: state.clone(), project_env: "PROJECT", ignore_off: ["STRICT=1"] }
+        provide { std.sys.Env.Test } {
+            for opt in [false,true] {
+                o.off_when_unregistered = opt
+                for i in 0..paths.len() {
+                    for j in 0..paths.len() {
+                        std.sys.Env.TestControl.set("PROJECT",paths[j])
+                        let p = scoped_policy(o,paths[i])?
+                        let expected = if i == 3 || j == 3 { "scope_unresolved" }
+                            else if i == 0 || j == 0 { "scope_on" }
+                            else if i == 2 || j == 2 { "scope_unregistered" }
+                            else { "scope_off" }
+                        assert p.scope == expected
+                        assert p.off == (expected == "scope_off" || (opt && expected == "scope_unregistered"))
+                    }
+                }
+            }
+            std.sys.Env.TestControl.set("PROJECT","")
+            assert scoped_policy(o,base)?.scope == "scope_unresolved"
+            std.sys.Env.TestControl.set("PROJECT",paused)
+            std.sys.Env.TestControl.set("STRICT","1")
+            assert !scoped_policy(o,base)?.off
+        }
+    }
+}
+
+test "scope keeps project policy and isolates sibling fragments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scope-local")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let state = "$base/state"
+        let active = scope_fixture(base,"demo")?
+        let sibling = "$base/other/demo"
+        std.sys.Fs.make_dir_all("$sibling/.git")?
+        std.sys.write_text("$state/demo/profile.md","---\nstatus: on\n---")?
+        std.sys.write_text("$state/demo/bguard.d/app.toml","[[escalate]]\nname='app'\nalways=true")?
+        let o = Options { mode: "dispatch", state: state.clone(), off_when_unregistered: true,
+            project_env: "PROJECT", ignore_off: ["STRICT=1"] }
+        provide { std.sys.Env.Test } {
+            assert scoped_policy(o,sibling)?.off
+            std.sys.Env.TestControl.set("STRICT","1")
+            let forced = scoped_policy(o,sibling)?
+            assert !forced.off && forced.escalations.is_empty()
+            std.sys.Env.TestControl.set("PROJECT",active)
+            assert scoped_policy(o,base)?.escalations.len() == 1
+            assert scoped_policy(o,active)?.escalations.len() == 1
+        }
     }
 }

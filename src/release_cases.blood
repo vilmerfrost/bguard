@@ -4,12 +4,12 @@ fn profile_cases() -> bool {
     for s in ["---\nreview_bots:\nsmoke: \"#!/usr/bin/env bash\"\nstatus: off # paused\n---",
         "---\r\nstatus:\toff\t# paused\r\nsmoke: 'a # b' # note\r\nextra: x#y\r\n---\r\n",
         "---\nstatus: off\nempty: # ok\n---\nstatus: on"] {
-        if !profile_off(s) { return false }
+        if !(profile_scope(s) is .Off) { return false }
     }
     for s in ["notes\n---\nstatus: off\n---", "---\nstatus: off\nreview_bots:",
         "---\nstatus: off\nbad\n---","---\nstatus: off#paused\n---","---\nstatus:\n---",
         "---\nstatus: off\nstatus: off\n---","---\nstatus: on\nsmoke: status#off\n---"] {
-        if profile_off(s) { return false }
+        if (profile_scope(s) is .Off) { return false }
     }
     true
 }
@@ -104,7 +104,7 @@ fn dispatch_markers(root: str) -> bool needs { std.sys.Process, std.sys.Fs } fai
     let args: Vec<str> = ["dispatch","--provider","codex","--policy",policy.clone(),"--escalate-cmd","/usr/bin/env"]
     let out = cli_fixture(args,r#"{"command":"git status","cmd":"git status"}"#,root)?
     let lines = out.stdout.split("\n")
-    successful(out) && lines.contains("BGUARD_VERSION=3.2.1") && lines.contains("BGUARD_DISPATCHED=1") &&
+    successful(out) && lines.contains("BGUARD_VERSION=3.2.2") && lines.contains("BGUARD_DISPATCHED=1") &&
         lines.contains("GUARD_MODE=strict") && !lines.contains("BGUARD_VERSION=old") && !lines.contains("BGUARD_DISPATCHED=0")
 }
 
@@ -141,7 +141,7 @@ test "dispatch replaces stale marker variables" {
         std.sys.Env.TestControl.set("BGUARD_VERSION","stale")
         std.sys.Env.TestControl.set("KEEP","yes")
         let vars = dispatch_env()?
-        assert vars.contains("BGUARD_DISPATCHED=1") && vars.contains("BGUARD_VERSION=3.2.1")
+        assert vars.contains("BGUARD_DISPATCHED=1") && vars.contains("BGUARD_VERSION=3.2.2")
         assert vars.contains("KEEP=yes") && !vars.contains("BGUARD_VERSION=stale") && !vars.contains("BGUARD_DISPATCHED=0")
     }
 }

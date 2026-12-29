@@ -40,11 +40,13 @@ fn worktree_main(root: str) -> str needs { std.sys.Fs } fails { Invalid } {
     std.path.parent(git) ?? { fail Invalid {} }
 }
 
-fn main_repo(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+// Only a complete walk to the filesystem root proves a non-Git directory.
+fn find_repo(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
     let root = physical_directory(path)?
     loop {
         let st = try { std.sys.Fs.stat(std.path.join(root,".git"))? } catch {
             std.sys.IoError { kind: .NotFound, .. } => {
+                if root == "/" { return "" }
                 let parent = std.path.parent(root) ?? { fail Invalid {} }
                 if parent == root || parent == "" { fail Invalid {} }
                 root = move parent
@@ -55,6 +57,24 @@ fn main_repo(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
         if st.kind is .Dir { return root }
         if st.kind is .File { return worktree_main(root)? }
         fail Invalid {}
+    }
+}
+
+fn main_repo(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let root = find_repo(path)?
+    if root == "" { fail Invalid {} }
+    root
+}
+
+@derive(Copy)
+enum Scope { On, Off, Unregistered, Unresolved }
+
+fn scope_name(scope: Scope) -> str {
+    match scope {
+        .On => "scope_on",
+        .Off => "scope_off",
+        .Unregistered => "scope_unregistered",
+        .Unresolved => "scope_unresolved",
     }
 }
 
@@ -82,84 +102,144 @@ fn profile_scalar(rest: str) -> str {
 
 // Deliberately accept only a flat front matter mapping. Ambiguous values,
 // duplicate keys, indentation or an unfinished document never grant bypass.
-fn profile_off(s: str) -> bool {
+fn profile_scope(s: str) -> Scope {
     let keys = Set.new<str>()
     let first = true
-    let off = false
+    let status = Scope.On
     for line in s.lines() {
         if first {
-            if line != "---" { return false }
+            if line != "---" { return Scope.Unresolved }
             first = false
             continue
         }
-        if line == "---" { return off }
+        if line == "---" { return status }
         if line.trim() == "" || line.trim().starts_with("#") { continue }
-        let colon = line.find(":") ?? { return false }
-        if colon == 0 { return false }
+        let colon = line.find(":") ?? { return Scope.Unresolved }
+        if colon == 0 { return Scope.Unresolved }
         for i in 0..colon {
-            if !ident_byte(line.byte(i),i == 0) && !(i > 0 && line.byte(i) == '-') { return false }
+            if !ident_byte(line.byte(i),i == 0) && !(i > 0 && line.byte(i) == '-') { return Scope.Unresolved }
         }
         let key = line[..colon].clone()
-        if !keys.insert(key.clone()) { return false }
+        if !keys.insert(key.clone()) { return Scope.Unresolved }
         let rest = line[colon + 1..].clone()
-        if rest != "" && !rest.starts_with(" ") && !rest.starts_with("\t") { return false }
+        if rest != "" && !rest.starts_with(" ") && !rest.starts_with("\t") { return Scope.Unresolved }
         let value = profile_scalar(rest)
+        if key == "status" {
+            if value == "off" { status = Scope.Off }
+            else if value != "on" { return Scope.Unresolved }
+        }
         if value == "" { continue }
         if value.starts_with("\"") {
-            if (try std.json.decode<str>(value)).is_err() { return false }
+            if (try std.json.decode<str>(value)).is_err() { return Scope.Unresolved }
         } else if value.starts_with("'") {
             if value.len() < 2 || !value.ends_with("'") ||
-                value[1..value.len()-1].clone().replace("''","").contains("'") { return false }
+                value[1..value.len()-1].clone().replace("''","").contains("'") { return Scope.Unresolved }
         } else {
             // Stay inside the plain scalar subset. Reject YAML indicators,
             // ambiguous nested values and control characters.
             if "[]{}!&*|>%@\x60,?".contains(value[0..std.text.decode_char(value,0).len]) ||
-                value.ends_with(":") || value.contains(": ") || value.starts_with("- ") { return false }
-            for b in 0..value.len() { if value.byte(b) < 32 { return false } }
+                value.ends_with(":") || value.contains(": ") || value.starts_with("- ") { return Scope.Unresolved }
+            for b in 0..value.len() { if value.byte(b) < 32 { return Scope.Unresolved } }
         }
-        if key == "status" { off = value == "off" }
+    }
+    Scope.Unresolved
+}
+
+// Only ENOENT is absence. A link, a non-directory or an I/O failure
+// must never count as a missing registration.
+fn entry_present(path: str, directory: bool) -> bool needs { std.sys.Fs } fails { Invalid } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return false,
+        _ => fail Invalid {}
+    }
+    if directory { if !(st.kind is .Dir) { fail Invalid {} } }
+    else if !(st.kind is .File) { fail Invalid {} }
+    true
+}
+
+fn registration(state: str, root: str) -> Scope needs { std.sys.Fs } fails { Invalid } {
+    if root == "" { return Scope.Unregistered }
+    let dir = std.path.join(state,base_name(root))
+    if !entry_present(dir,true)? { return Scope.Unregistered }
+    let pointer = std.path.join(dir,"repo-path")
+    let registered = entry_present(pointer,false)?
+    if registered {
+        let saved = pointer_line(pointer)?
+        if !saved.starts_with("/") { fail Invalid {} }
+        if saved != root {
+            let other = physical_directory(saved)?
+            if other != root {
+                // A stale path to a non-checkout is not evidence of another clone.
+                if main_repo(other)? != other { fail Invalid {} }
+                return Scope.Unregistered
+            }
+        }
+    }
+    let profile = std.path.join(dir,"profile.md")
+    if !entry_present(profile,false)? { return Scope.Unregistered }
+    let status = profile_scope(metadata_text(profile)?)
+    if !registered && !(status is .Unresolved) { return Scope.Unregistered }
+    status
+}
+
+struct RepoScope { root: str = "", status: Scope = .Unresolved }
+
+fn repo_scope(state: str, path: str) -> RepoScope needs { std.sys.Fs } {
+    let root = find_repo(path) ?? { return RepoScope {} }
+    let status = registration(state,root) ?? Scope.Unresolved
+    RepoScope { root: move root, status }
+}
+
+fn combined_scope(a: Scope, b: Scope) -> Scope {
+    if a is .Unresolved || b is .Unresolved { return Scope.Unresolved }
+    if a is .On || b is .On { return Scope.On }
+    if a is .Unregistered || b is .Unregistered { return Scope.Unregistered }
+    Scope.Off
+}
+
+fn force_policy(o: Options) -> bool needs { std.sys.Env } {
+    for pair in o.ignore_off {
+        let eq = pair.find("=") ?? { return true }
+        if std.sys.Env.var(pair[..eq].clone()) is .Some(value) {
+            if value == pair[eq + 1..] { return true }
+        }
     }
     false
 }
 
-fn registered_off(state: str, root: str) -> bool needs { std.sys.Fs } {
-    if root == "" { return false }
-    let dir = std.path.join(state,base_name(root))
-    let st = std.sys.Fs.stat(dir) ?? { return false }
-    if !(st.kind is .Dir) { return false }
-    // Most registered repositories are active. Their profile alone settles it.
-    if !profile_off(metadata_text(std.path.join(dir,"profile.md")) ?? "") { return false }
-    let saved = pointer_line(std.path.join(dir,"repo-path")) ?? { return false }
-    // root is already physical, so an identical spelling needs no second walk.
-    saved == root || (saved.starts_with("/") && (physical_directory(saved) ?? "") == root)
-}
-
-fn bypass(o: Options, root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    for pair in o.ignore_off {
-        let eq = pair.find("=") ?? { return false }
-        if std.sys.Env.var(pair[..eq].clone()) is .Some(value) {
-            if value == pair[eq + 1..] { return false }
-        }
-    }
-    if !registered_off(o.state,root) { return false }
-    if o.project_env != "" {
-        if std.sys.Env.var(o.project_env) is .Some(path) {
-            let other = main_repo(path) ?? { return false }
-            if other != root && !registered_off(o.state,other) { return false }
-        }
-    }
-    true
+fn local_policy(mut dirs: Vec<str>, state: str, root: str) needs { std.sys.Fs } fails { Invalid } {
+    if root == "" { return }
+    let dir = std.path.join(std.path.join(state,base_name(root)),"bguard.d")
+    if std.sys.Fs.exists(dir) ?? { fail Invalid {} } { dirs.push(move dir) }
 }
 
 fn scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     if o.state == "" { return load_policies(o.policy,o.policy_dirs)? }
-    let root = main_repo(cwd) ?? { return load_policies(o.policy,o.policy_dirs)? }
-    if bypass(o,root) { return Policy { off: true } }
+    let here = repo_scope(o.state,cwd)
+    let status = here.status
+    let project = RepoScope {}
+    if o.project_env != "" {
+        if std.sys.Env.var(o.project_env) is .Some(path) {
+            project = repo_scope(o.state,path)
+            status = combined_scope(status,project.status)
+        }
+    }
+    if force_policy(o) { status = Scope.On }
+    if status is .Off || (o.off_when_unregistered && status is .Unregistered) {
+        return Policy { off: true, scope: scope_name(status) }
+    }
     let dirs = o.policy_dirs.clone()
-    let dir = std.path.join(std.path.join(o.state,base_name(root)),"bguard.d")
-    let exists = std.sys.Fs.exists(dir) ?? { fail Invalid {} }
-    if exists { dirs.push(move dir) }
-    load_policies(o.policy,dirs)?
+    // Preserve legacy basename lookup unless the caller opted into registration checks.
+    if !o.off_when_unregistered || !(here.status is .Unregistered) {
+        local_policy(mut dirs,o.state,here.root)?
+    }
+    if o.off_when_unregistered && project.root != here.root &&
+        (project.status is .On || project.status is .Unresolved) {
+        local_policy(mut dirs,o.state,project.root)?
+    }
+    let policy = load_policies(o.policy,dirs)?
+    policy.scope = scope_name(status)
+    policy
 }
 
 fn env_name(s: str) -> bool {

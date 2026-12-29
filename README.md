@@ -1,4 +1,4 @@
-# bguard v3.2.1
+# bguard v3.2.2
 
 ## Quick start for agents
 
@@ -8,7 +8,7 @@ Start with `bguard explain --cmd 'git status' --json`. Use `bguard --version` to
 
 Replay borrows records from the validated log. Nested objects can be checked without an extra copy. The hard denylist, policy precedence and host approval rules still apply.
 
-`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON) or skipped by repository scope (`scope_off`). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown, repeated, missing or invalid flag, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. You can repeat `--policy-dir`, `--ignore-off-if-env` and `--escalate-arg`.
+`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports the scope in text and JSON (`scope`). JSON keeps `policy_loaded` for loaded policy and `scope_off` for a decision to skip it. A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown, repeated, missing or invalid flag, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. You can repeat `--policy-dir`, `--ignore-off-if-env` and `--escalate-arg`.
 
 **Zero-Friction Hard-Denylist**. All adapters allow valid calls by default on every host and repository. Group A and explicit policy denials or deferrals still block calls. No command registration is required. Upgrading from v2 opens access to arbitrary tools, scripts, network requests and repository changes. Review host approvals and add any local restrictions before upgrading.
 
@@ -81,7 +81,7 @@ printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' |
 
 Dispatch reads at most 1,048,576 bytes, normalizes the event and resolves its scope before loading policy. An invalid event, policy error, `--audit` failure, denial or deferral returns a provider denial and exit 0. An allowed event with no matching escalation prints the provider's allow response and exits 0. Both paths run entirely in Blood without starting a child.
 
-Only the first matching `[[escalate]]` launches the fallback. Each `--escalate-arg` supplies one literal argument in order. The command runs directly with the original stdin bytes and inherits the environment with `BGUARD_DISPATCHED=1` and `BGUARD_VERSION=3.2.1` set for the child. These replace stale values. The child environment must be valid UTF-8. Its stdout, stderr and exit code pass through unchanged. The fallback must implement the host's decision contract. A match without a command returns a deny with `dispatch_no_escalate_cmd`. A launch failure returns a deny with `dispatch_escalate_failed`. Both exit 0. Use `--audit FILE.jsonl` for the local decision. An escalation records the selected rule before launch. A failed launch adds a denial.
+Only the first matching `[[escalate]]` launches the fallback. Each `--escalate-arg` supplies one literal argument in order. The command runs directly with the original stdin bytes and inherits the environment with `BGUARD_DISPATCHED=1` and `BGUARD_VERSION=3.2.2` set for the child. These replace stale values. The child environment must be valid UTF-8. Its stdout, stderr and exit code pass through unchanged. The fallback must implement the host's decision contract. A match without a command returns a deny with `dispatch_no_escalate_cmd`. A launch failure returns a deny with `dispatch_escalate_failed`. Both exit 0. Use `--audit FILE.jsonl` for the local decision. An escalation records the selected rule before launch. A failed launch adds a denial.
 
 ```toml
 [[escalate]]
@@ -171,9 +171,23 @@ status: off  # use built-in blocks only
 
 Start the header with `---` on line one and close it with a separate `---` line. LF and CRLF work. Empty fields such as `review_bots:` and hashes in values such as `smoke: "#!/usr/bin/env bash"` are valid. A space or tab before `#` starts a trailing comment in `status: off # paused`.
 
-Bypass requires a physical path match and a single plain `status: off` inside closed front matter. Missing, ambiguous or unsupported metadata keeps policy active. If the named project variable is set, its directory must also qualify. Any matching `--ignore-off-if-env NAME=VALUE` keeps policy active. Off skips all policy files, directories and escalation. Built-in denials and audit still apply.
+By default, only a matching registration with a single plain `status: off` skips policy and escalation. For `dispatch` and `explain`, add `--off-when-unregistered` once with `--repo-state-dir DIR` to include unregistered directories. Repeating the flag or omitting the state option exits 2.
 
-Otherwise, bguard loads the explicit policy, global directories in order, then `/etc/bguard/repos/demo/bguard.d/*.toml` when present. Keep repository basenames unique in the state directory. A missing registration cannot grant bypass. A malformed policy blocks the event.
+```sh
+./bguard explain --cmd 'git status' --repo-state-dir /etc/bguard/repos \
+  --off-when-unregistered --project-env PROJECT_ROOT --json
+```
+
+| Explain scope | Meaning | Default | With the flag |
+| --- | --- | --- | --- |
+| `scope_on` | Matching profile with `status: on` or no status, or a matching environment override | Run policy | Run policy |
+| `scope_off` | Matching profile with `status: off` | Group A only | Group A only |
+| `scope_unregistered` | Outside Git, missing registration, missing `repo-path` or `profile.md`, or a verified different clone | Run policy | Group A only |
+| `scope_unresolved` | Invalid directory, broken worktree backlink, unreadable metadata, invalid pointer or malformed header | Run policy | Run policy |
+
+When `--project-env NAME` is set and the variable exists, check both directories. An unresolved directory takes precedence, then an active one, then an unregistered one. Both must qualify to skip policy. Any matching `--ignore-off-if-env NAME=VALUE` forces policy on. With the flag, dispatch treats omitted `cwd` as unresolved. An explicit empty `cwd` is an invalid event. Explain uses the process directory. Built-in denials and audit remain active even when all policy files, directories and escalation are skipped.
+
+When policy runs, bguard loads the explicit file, global directories in order, then the checkout’s `bguard.d` fragments. Without the flag, local lookup uses the main checkout basename as before. With the flag, unregistered checkouts never inherit another clone’s fragments. A distinct active or unresolved project also contributes its local directory when its root is known. A malformed policy blocks the event.
 
 ## Policy and limits
 
@@ -271,7 +285,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 89 unit tests and 63 torture checks cover seven dispatch adapters, 188 hostile cases, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 32 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
+Run the commands in [AGENTS.md](AGENTS.md). The 94 unit tests and 66 torture checks cover seven dispatch adapters, 188 hostile cases, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 32 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
 
 ### Cold dispatch benchmark
 
@@ -284,7 +298,7 @@ Build the release binary first. From the repository root run
 
 The Blood harness runs seven batches of 50 fresh processes. All run `./bguard dispatch --provider claude --repo-state-dir DIR --escalate-cmd /bin/cat` against a temporary registered repository with an active profile and empty local policy directory. The first measures scope alone. The second adds `--policy example.toml`, including validation of its 32 cases. Both pipe a Claude Bash event for `git status`. The third applies 60 `match_write_targets` rules to a line of five commands. These three require `{}` followed by LF. The last four check `bcomp run` denials for forced push, admin merge, protected reads and destructive removal. Each requires the expected denial code. All seven require exit 0 and empty stderr. The median in nanoseconds includes spawn through exit. Timing depends on host load and filesystem state.
 
-bguard resolves the paths a command writes once, then compares every rule with the result. An active profile skips the registered path check. The table compares commit `ead0467` with this approach. Each cell is the median in milliseconds of 250 interleaved runs for `git status` and 100 for the five-command line, with an active repository profile.
+bguard resolves the paths a command writes once, then compares every rule with the result. The historical table compares commit `ead0467` with an earlier implementation that skipped the path check for active profiles. Current scope discovery checks the registration path for active profiles too. Each cell is the median in milliseconds of 250 interleaved runs for `git status` and 100 for the five-command line, with an active repository profile.
 
 | Host | `git status`, example policy | Five commands, 60 write rules |
 | --- | ---: | ---: |

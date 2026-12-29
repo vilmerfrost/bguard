@@ -28,7 +28,7 @@ pub struct Escalation {
 
 pub struct Policy {
     // off marks a repository whose scope skips policy, as opposed to no policy.
-    loaded: bool = false, off: bool = false,
+    loaded: bool = false, off: bool = false, scope: str = "scope_on",
     escalations: Vec<Escalation> = [],
     rules: Vec<Rule> = [],
     cases: Vec<ToolEvent> = [],

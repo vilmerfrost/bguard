@@ -5,7 +5,7 @@ fn dispatch_provider(s: str) -> bool {
 }
 
 struct Options {
-    state: str = "", project_env: str = "", ignore_off: Vec<str> = [],
+    state: str = "", off_when_unregistered: bool = false, project_env: str = "", ignore_off: Vec<str> = [],
     mode: str, provider: str = "auto", policy: str = "", policy_dirs: Vec<str> = [], cmd: str = "", file: str = "",
     tool: str = "", escalate_cmd: str = "", escalate_args: Vec<str> = [],
     audit_log: str = "", audit: str = "", log: str = "", json: bool = false, stream: bool = false,
@@ -34,6 +34,10 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
         if !one(k,["--policy-dir","--ignore-off-if-env"]) && !seen.insert(k.clone()) { fail Invalid {} }
         i += 1
         if k == "--json" && o.mode != "dispatch" { o.json = true; continue }
+        if k == "--off-when-unregistered" && one(o.mode,["dispatch","explain"]) {
+            o.off_when_unregistered = true
+            continue
+        }
         if k == "--stream" && o.mode == "check" { o.stream = true; continue }
         if i >= a.len() || (a[i].trim() == "" && !(o.mode == "dispatch" && k == "--escalate-cmd")) { fail Invalid {} }
         let v = a[i]
@@ -62,7 +66,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
         else { fail Invalid {} }
     }
     if one(o.mode,["hook","dispatch"]) && !dispatch_provider(o.provider) { fail Invalid {} }
-    if o.state == "" && (o.project_env != "" || !o.ignore_off.is_empty()) { fail Invalid {} }
+    if o.state == "" && (o.off_when_unregistered || o.project_env != "" || !o.ignore_off.is_empty()) { fail Invalid {} }
     if o.mode == "replay" && o.log == "" { fail Invalid {} }
     if one(o.mode, ["replay","test-policy"]) && o.policy == "" && o.policy_dirs.is_empty() && o.state == "" { fail Invalid {} }
     if o.mode == "explain" && o.cmd == "" && o.file == "" { fail Invalid {} }
@@ -283,7 +287,7 @@ fn dispatch_response(o: Options, e: ToolEvent, v: Verdict) -> u8 needs { std.os.
 }
 
 fn dispatch_env() -> Vec<str> needs { std.sys.Env } fails { Invalid } {
-    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.2.1"]
+    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.2.2"]
     for entry in std.sys.Env.vars_bytes() {
         let key = entry.key.to_str() ?? { fail Invalid {} }
         if one(key,["BGUARD_DISPATCHED","BGUARD_VERSION","BLOOD_PROFILE_STATS_FD","BLOOD_PROFILE_ALLOC_SITES","BLOOD_PROFILE_STATS_PPID"]) { continue }
@@ -318,7 +322,8 @@ fn dispatch(o: Options) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Proces
     let input = std.sys.Stdio.read_all_bytes(1048576) ?? { return dispatch_response(o,ToolEvent {},deny("event","oversized or unreadable input")) }
     let raw = input.to_str() ?? { return dispatch_response(o,ToolEvent {},deny("event","invalid input encoding")) }
     let e = normalize(raw,o.provider) ?? { return dispatch_response(o,ToolEvent {},deny("event","invalid event")) }
-    let p = scoped_policy(o,e.cwd) ?? { return dispatch_response(o,e,deny("policy","missing or invalid policy")) }
+    let scope_cwd = if o.off_when_unregistered && !e.cwd_supplied { "" } else { e.cwd.clone() }
+    let p = scoped_policy(o,scope_cwd) ?? { return dispatch_response(o,e,deny("policy","missing or invalid policy")) }
     let v = route(e,p)
     if !v.escalate { return dispatch_response(o,e,v) }
     if o.escalate_cmd == "" { return dispatch_response(o,e,deny("dispatch_no_escalate_cmd","missing escalation command")) }
@@ -357,12 +362,12 @@ fn run(o: Options) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, st
         let v = route(e,p)
         let line = if o.json {
             let encoded = std.json.encode(v)
-            "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},${encoded[1..]}"
+            "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},\"scope\":\"${p.scope}\",${encoded[1..]}"
         } else {
-            let policy_info = if p.off { "skipped (repository scope is off, built-in blocks only)" }
+            let policy_info = if p.off { "skipped (built-in blocks only)" }
                 else if p.loaded { "loaded (${p.rules.len()} rules, ${p.escalations.len()} escalations)" }
                 else { "none (built-in defaults only, pass --policy-dir DIR)" }
-            "${v.action} [${v.rule}] ${v.reason}\npolicy: $policy_info\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.json.encode(v.commands)}"
+            "${v.action} [${v.rule}] ${v.reason}\nscope: ${p.scope}\npolicy: $policy_info\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.json.encode(v.commands)}"
         }
         std.sys.Stdio.write_out("$line\n")?
         return if v.action == "allow" { 0 } else { 2 }
@@ -380,7 +385,7 @@ fn is_help_request(a: Vec<str>) -> bool {
 }
 
 fn usage_text() -> str {
-    r#"Use this instead of running a command to test whether policy allows it (bguard 3.2.1).
+    r#"Use this instead of running a command to test whether policy allows it (bguard 3.2.2).
   bguard explain --cmd 'git status' --json
   printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard check --provider claude --json
   bguard test-policy example.toml --json
@@ -400,6 +405,11 @@ Hook and dispatch providers: claude codex antigravity muse droid opencode generi
 Check and replay also support auto, cursor and mcp.
 Hook, dispatch, explain and test-policy accept --repo-state-dir DIR,
 --project-env NAME and repeatable --ignore-off-if-env NAME=VALUE.
+Dispatch and explain accept --off-when-unregistered with --repo-state-dir DIR.
+By default only registered off profiles skip policy and escalation. Opt in to
+include scratch directories and unregistered checkouts. Group A always applies.
+An active or unresolved cwd or project, or an environment override, keeps policy active.
+Explain reports scope_on, scope_off, scope_unregistered or scope_unresolved.
 
 Group A blocks secret access, forced or deleting pushes, gh credential operations,
 admin merges and catastrophic filesystem commands. Everything else is allowed by default
@@ -415,8 +425,8 @@ fn known_flags(mode: str) -> Vec<str> {
     let list: str = match mode {
         "check" => "--provider --policy --policy-dir --audit --stream --json",
         "hook" => "--provider --policy --policy-dir --audit --audit-log --json",
-        "dispatch" => "--provider --policy --policy-dir --audit --audit-log --escalate-cmd --escalate-arg",
-        "explain" => "--tool --cmd --file --policy --policy-dir --json",
+        "dispatch" => "--provider --policy --policy-dir --audit --audit-log --escalate-cmd --escalate-arg --off-when-unregistered",
+        "explain" => "--tool --cmd --file --policy --policy-dir --json --off-when-unregistered",
         "replay" => "--policy --policy-dir --log --provider --json",
         "test-policy" => "--policy --policy-dir --json",
         _ => "--all",
@@ -453,7 +463,7 @@ fn usage_reason(a: Vec<str>) -> str {
         if !k.starts_with("-") { return "unexpected argument for bguard $mode" }
         if !flags.contains(k) { return "unknown flag${flag_name(k)} for bguard $mode" }
         if !seen.insert(k.clone()) && !one(k,["--policy-dir","--ignore-off-if-env","--escalate-arg"]) { return "repeated flag $k" }
-        if one(k, ["--json","--stream","--all"]) { continue }
+        if one(k, ["--json","--stream","--all","--off-when-unregistered"]) { continue }
         if i >= a.len() || (a[i].trim() == "" && !one(k,["--escalate-cmd","--escalate-arg"])) { return "missing value for $k" }
         let v = a[i]
         if v.starts_with("--") && !one(k,["--cmd","--file","--escalate-arg"]) { return "missing value for $k" }
@@ -467,7 +477,7 @@ fn usage_reason(a: Vec<str>) -> str {
     if mode == "torture-check" { return "missing flag --all" }
     if one(mode,["hook","dispatch"]) && !seen.contains("--provider") { return "missing flag --provider" }
     if !seen.contains("--repo-state-dir") {
-        for k in ["--project-env","--ignore-off-if-env"] { if seen.contains(k) { return "$k needs --repo-state-dir" } }
+        for k in ["--off-when-unregistered","--project-env","--ignore-off-if-env"] { if seen.contains(k) { return "$k needs --repo-state-dir" } }
     }
     if mode == "replay" && !seen.contains("--log") { return "missing flag --log" }
     if mode == "explain" && !seen.contains("--cmd") && !seen.contains("--file") { return "missing flag --cmd or --file" }
@@ -536,7 +546,7 @@ priv fn run_counted(a: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 {
     provide { CountStdout(total) } {
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 3.2.1\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 3.2.2\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {
