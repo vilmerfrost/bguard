@@ -5,10 +5,21 @@ fn dispatch_provider(s: str) -> bool {
 }
 
 struct Options {
+    image: Option<std.sys.FileId> = .None,
+    // Positions in the full argv including the executable. Zero means absent.
+    inspection: Inspection = Inspection {},
     state: str = "", off_when_unregistered: bool = false, project_env: str = "", ignore_off: Vec<str> = [],
     mode: str, provider: str = "auto", policy: str = "", policy_dirs: Vec<str> = [], cmd: str = "", file: str = "",
     tool: str = "", escalate_cmd: str = "", escalate_args: Vec<str> = [],
     audit_log: str = "", audit: str = "", log: str = "", json: bool = false, stream: bool = false,
+}
+
+fn option_key(mode: str, word: str) -> str {
+    if mode == "explain" {
+        if word.starts_with("--cmd=") { return "--cmd" }
+        if word.starts_with("--file=") { return "--file" }
+    }
+    word.clone()
 }
 
 fn options(a: Vec<str>) -> Options fails { Invalid } {
@@ -24,7 +35,8 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
     }
     let seen = Set.new<str>()
     while i < a.len() {
-        let k = a[i]
+        let k = option_key(o.mode,a[i])
+        let attached = k != a[i]
         if o.mode == "dispatch" && k == "--escalate-arg" {
             if i + 1 >= a.len() { fail Invalid {} }
             o.escalate_args.push(a[i + 1].clone())
@@ -39,10 +51,11 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
             continue
         }
         if k == "--stream" && o.mode == "check" { o.stream = true; continue }
-        if i >= a.len() || (a[i].trim() == "" && !(o.mode == "dispatch" && k == "--escalate-cmd")) { fail Invalid {} }
-        let v = a[i]
+        if !attached && i >= a.len() { fail Invalid {} }
+        let v = if attached { a[i-1][k.len()+1..].clone() } else { a[i].clone() }
+        if v.trim() == "" && !(o.mode == "dispatch" && k == "--escalate-cmd") { fail Invalid {} }
         if v.starts_with("--") && k != "--cmd" && k != "--file" { fail Invalid {} }
-        i += 1
+        if !attached { i += 1 }
         if k == "--provider" && one(o.mode, ["check","hook","dispatch","replay"]) && valid_provider(v) { o.provider = v.clone() }
         else if k == "--policy" && o.policy == "" { o.policy = v.clone() }
         else if one(k,["--repo-state-dir","--project-env","--ignore-off-if-env"]) {
@@ -58,8 +71,8 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
         else if k == "--policy-dir" { o.policy_dirs.push(v.clone()) }
         else if k == "--escalate-cmd" && o.mode == "dispatch" { o.escalate_cmd = v.clone() }
         else if k == "--tool" && o.mode == "explain" { o.tool = v.clone() }
-        else if k == "--cmd" && o.mode == "explain" { o.cmd = v.clone() }
-        else if k == "--file" && o.mode == "explain" { o.file = v.clone() }
+        else if k == "--cmd" && o.mode == "explain" { o.cmd = v.clone(); o.inspection.cmd_at = i }
+        else if k == "--file" && o.mode == "explain" { o.file = v.clone(); o.inspection.file_at = i }
         else if k == "--audit-log" && one(o.mode, ["hook","dispatch"]) { o.audit_log = v.clone() }
         else if k == "--audit" && one(o.mode, ["check","hook","dispatch"]) { o.audit = v.clone() }
         else if k == "--log" && o.mode == "replay" { o.log = v.clone() }
@@ -287,7 +300,7 @@ fn dispatch_response(o: Options, e: ToolEvent, v: Verdict) -> u8 needs { std.os.
 }
 
 fn dispatch_env() -> Vec<str> needs { std.sys.Env } fails { Invalid } {
-    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.2.2"]
+    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.2.3"]
     for entry in std.sys.Env.vars_bytes() {
         let key = entry.key.to_str() ?? { fail Invalid {} }
         if one(key,["BGUARD_DISPATCHED","BGUARD_VERSION","BLOOD_PROFILE_STATS_FD","BLOOD_PROFILE_ALLOC_SITES","BLOOD_PROFILE_STATS_PPID"]) { continue }
@@ -360,6 +373,8 @@ fn run(o: Options) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, st
         let e = ToolEvent { command: o.cmd.clone(), file_path: o.file.clone() }
         set_tool(mut e,tool) ?? { return emit(deny("event","invalid tool name"),"auto","check") }
         let v = route(e,p)
+        // The reason identifies the operand. Never echo fenced argv in a trace.
+        if v.deny_code == "secret" { v.commands.clear() }
         let line = if o.json {
             let encoded = std.json.encode(v)
             "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},\"scope\":\"${p.scope}\",${encoded[1..]}"
@@ -385,7 +400,7 @@ fn is_help_request(a: Vec<str>) -> bool {
 }
 
 fn usage_text() -> str {
-    r#"Use this instead of running a command to test whether policy allows it (bguard 3.2.2).
+    r#"Use this instead of running a command to test whether policy allows it (bguard 3.2.3).
   bguard explain --cmd 'git status' --json
   printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard check --provider claude --json
   bguard test-policy example.toml --json
@@ -415,6 +430,9 @@ Group A blocks secret access, forced or deleting pushes, gh credential operation
 admin merges and catastrophic filesystem commands. Everything else is allowed by default
 unless local policy denies or defers it.
 Replay and test-policy need a policy source. Explain needs --cmd or --file.
+Explain accepts --cmd=CMD and --file=PATH too. Only those payloads in a direct,
+literal explain call to this binary (including via trusted PATH) are simulation
+inputs. File checks can inspect links and metadata. Check reads stdin only.
 Exit 0 allow or pass, 1 mismatches or failed torture check, 2 blocked check/explain, invalid input or usage.
 Hook and dispatch return 0 for a delivered decision, including denial.
 Dispatch forwards an escalated command's exit status. Host approvals still apply.
@@ -458,12 +476,17 @@ fn usage_reason(a: Vec<str>) -> str {
     let i: u64 = 1
     if mode == "test-policy" && i < a.len() && a[i].trim() != "" && !a[i].starts_with("-") { seen.insert("--policy"); i += 1 }
     while i < a.len() {
-        let k = a[i]
+        let k = option_key(mode,a[i])
+        let attached = k != a[i]
         i += 1
         if !k.starts_with("-") { return "unexpected argument for bguard $mode" }
         if !flags.contains(k) { return "unknown flag${flag_name(k)} for bguard $mode" }
         if !seen.insert(k.clone()) && !one(k,["--policy-dir","--ignore-off-if-env","--escalate-arg"]) { return "repeated flag $k" }
         if one(k, ["--json","--stream","--all","--off-when-unregistered"]) { continue }
+        if attached {
+            if a[i-1][k.len()+1..].trim() == "" { return "missing value for $k" }
+            continue
+        }
         if i >= a.len() || (a[i].trim() == "" && !one(k,["--escalate-cmd","--escalate-arg"])) { return "missing value for $k" }
         let v = a[i]
         if v.starts_with("--") && !one(k,["--cmd","--file","--escalate-arg"]) { return "missing value for $k" }
@@ -546,7 +569,7 @@ priv fn run_counted(a: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 {
     provide { CountStdout(total) } {
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 3.2.2\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 3.2.3\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {
@@ -565,6 +588,7 @@ priv fn run_counted(a: Vec<str>, total: std.sync.Atomic<u64>) -> u8
             }
             return emit(deny("usage",usage_reason(a)),"auto","check")
         }
+        o.image = running_image()
         run(o) ?? { emit(deny("io","operation failed"),o.provider,o.mode) }
     }
 }

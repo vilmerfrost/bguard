@@ -1,0 +1,140 @@
+namespace bguard
+
+test "explain records only parsed value positions and accepts attached values" {
+    let o = options(["explain","--json","--cmd=echo a=b","--tool","Write","--file","sample"])?
+    assert o.inspection.cmd_at == 3 && o.inspection.file_at == 7 && o.cmd == "echo a=b" && o.file == "sample"
+    let other = options(["explain","--file=a=b","--cmd","--file=x"])?
+    assert other.inspection.file_at == 2 && other.inspection.cmd_at == 4 && other.cmd == "--file=x"
+    let invalid: Vec<Vec<str>> = [["check","--cmd=x"],["check","--file","x"],["explain","--cmd="],
+        ["explain","--file= "],["explain","--cmd=x","--cmd","y"],["explain","--file","x","--file=y"]]
+    for args in invalid {
+        assert (try options(args)).is_err()
+    }
+    assert usage_reason(["explain","--file=a","--file","b"]) == "repeated flag --file"
+    assert usage_reason(["explain","--cmd="]) == "missing value for --cmd"
+}
+
+fn inspection_denials() -> Vec<str> {
+    [
+        "./fake-bguard explain --cmd 'cat .env'",
+        "./bguard explain --cmd 'cat .env'",
+        "./linked/bguard explain --cmd 'cat .env'",
+        "PATH=/tmp/evil bguard explain --cmd 'cat .env'",
+        "env PATH=/tmp/evil bguard explain --file .env",
+        "PATH=/tmp/evil; bguard explain --file .env",
+        "SECRET=.env bguard explain --cmd 'git status'",
+        "timeout .env bguard explain --cmd 'git status'",
+        "bguard explain --policy .env --cmd 'git status'",
+        "bguard explain --policy-dir .ssh --cmd 'git status'",
+        "bguard explain --audit .env --cmd 'git status'",
+        "bguard explain --repo-state-dir .aws --cmd 'git status'",
+        "bguard explain --repo-state-dir state --project-env .env --cmd ls",
+        "bguard explain --repo-state-dir state --ignore-off-if-env MODE=.env --cmd ls",
+        "bguard explain --cmd 'cat .env' > .env",
+        "bguard explain --cmd 'cat .env' && cat .env",
+        r#"bguard explain --cmd "$(cat .env)""#,
+        "bguard explain --cmd 'git status' .env",
+        "bguard explain -- --cmd .env",
+        "bguard explain --cmd --policy .env",
+        "bguard explain --file --cmd .env",
+        "bguard --policy public explain --cmd .env",
+        "bguard explain --file=.env --policy .env",
+        "bguard explain --cmd=.env --cmd ls",
+        "bguard explain --cmd .env --unknown",
+        "bguard explain --tool .env --cmd ls",
+        "bguard explain --cmd ls --policy=.env",
+        "bguard explain --cmd ls --audit-log .env",
+        "bguard explain --file=.env --policy-dir .ssh",
+        "bguard explain --cmd ls < .env",
+        "bguard explain --cmd ls | cat .env",
+        "bguard explain --cmd ls --policy .env",
+        "bguard explain --cmd=.env --tool .env",
+        "bguard explain --cmd=.env --file=.env --policy .env",
+        "bguard explain --cmd=.env --file=.env --file=ok",
+        "bguard explain --cmd .env --",
+        "bguard explain --cmd .env --json --json",
+        "bguard check --cmd 'cat .env'",
+        "bguard check --file=.env",
+        "bguard check --audit .env",
+        "bguard hook --provider claude --policy .env",
+        "bguard dispatch --provider claude --policy .env",
+        "bguard test-policy --policy .env",
+        "bguard test-policy .env",
+        "bguard replay --policy .env",
+        "bguard replay --log .env --policy public",
+        "my-helper.sh arg1 arg2 /path/to/secret.key",
+        "cat .env",
+    ]
+}
+
+fn inspection_cases(dir: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/bin")?
+    std.sys.Fs.make_dir_all("$dir/linked")?
+    let root = std.sys.Fs.resolve(dir)?
+    let exe = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    std.sys.Fs.symlink(exe,"$root/bin/bguard")?
+    std.sys.Fs.symlink("/bin/cat","$root/linked/bguard")?
+    std.sys.Fs.symlink("private-example.key","$root/alias")?
+    for name in ["bguard","fake-bguard"] { std.sys.write_text("$root/$name","#!/bin/sh\nexit 1\n")? }
+    let p = Policy { image: running_image() }
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("PATH","$root/missing:$root/bin")
+        if approval("$root/bin","./bguard explain --file .env",p).action != "allow" { return false }
+        if approval(root,"bguard explain --file alias",p).action != "allow" ||
+            route(ToolEvent { cwd: root.clone(), file_path: "alias" },p).deny_code != "secret" { return false }
+        if approval(root,"if bguard explain --file .env",p).deny_code != "secret" { return false }
+        for cmd in ["bguard explain --cmd 'cat .env' --json","bguard explain --cmd='tool /etc/app.key'",
+            "bguard explain --tool Write --file .env","bguard explain --cmd 'rm -rf /'",
+            "bguard explain --file=.env --cmd='cat .env'","bguard explain --policy public --file .env --json",
+            "'$exe' explain --file .env","./bin/bguard explain --cmd 'cat .env'"] {
+            if approval(root,cmd,p).action != "allow" { return false }
+        }
+        let denials = inspection_denials()
+        if denials.len() != 48 { return false }
+        for cmd in denials {
+            let v = approval(root,cmd,p)
+            if v.deny_code != "secret" || v.reason.contains("/path/to") || v.reason.contains("cat ") { return false }
+        }
+        let e = ToolEvent { cwd: root.clone(), command: "bguard explain --file .env" }
+        if route(e,Policy {}).deny_code != "secret" { return false }
+        p.escalations = [Escalation { name: "review", commands: ["bguard explain --file .env"] }]
+        if !route(e,p).escalate { return false }
+        p.rules = [Rule { id: "local", action: "deny", arg: ".env" }]
+        if route(e,p).rule != "local" { return false }
+        p.rules = [Rule { id: "permit", action: "allow", cmd: "bguard", allow_secret_globs: ["keys/*.key"] }]
+        if approval(root,"bguard explain --policy keys/test.key --cmd ls",p).deny_code != "secret" { return false }
+        p.rules.clear()
+        for path in ["$root:$root/bin","$root/linked:$root/bin",":$root/bin",".:$root/bin"] {
+            std.sys.Env.TestControl.set("PATH",path)
+            if route(e,p).deny_code != "secret" { return false }
+        }
+        true
+    }
+}
+
+test "explain fences real operands and verifies PATH, explicit files and policy precedence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("inspect")?
+        let ok = inspection_cases(dir.path()) ?? false
+        std.r#test.TempDir.close(move dir)?
+        assert ok
+    }
+}
+
+fn inspection_cli() -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let text = std.json.encode("'$exe' explain --file .env")
+    let input = "{\"command\":$text}"
+    let nested = cli_fixture(["explain","--cmd","'$exe' explain --file=hidden-example.key","--json"],"","")?
+    if !successful(nested) || nested.stdout.contains("hidden-example") || !nested.stdout.contains("[path]") { return false }
+    for mode in ["hook","dispatch","check"] {
+        let out = cli_fixture([mode.clone(),"--provider","claude"],input,"")?
+        if !successful(out) || out.stdout != "{}\n" { return false }
+    }
+    for arg in ["--cmd=cat hidden-example.key","--file=hidden-example.key"] {
+        let out = cli_fixture(["explain",arg.clone(),"--json"],"","")?
+        if out.status != (std.sys.Exit.Code { code: 2 }) || !out.stdout.contains("\"deny_code\":\"secret\"") ||
+            out.stdout.contains("hidden-example") || out.stderr != "" { return false }
+    }
+    true
+}

@@ -1,0 +1,84 @@
+namespace bguard
+
+// Capture the host identity once, including for a long-lived check --stream.
+// Neither argv[0] nor an event's cwd can identify the running program.
+fn running_image() -> Option<std.sys.FileId> needs { std.sys.Process, std.sys.Fs } {
+    let path = if std.os.linux() { "/proc/self/exe" } else { std.sys.Process.self_path() ?? { return .None } }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? { return .None }
+    if !(st.kind is .File) { return .None }
+    st.file_id()
+}
+
+fn same_image(path: str, image: std.sys.FileId) -> bool needs { std.sys.Fs } {
+    // A process-relative link can denote a different file in the caller.
+    let dir = std.path.parent(path) ?? { return false }
+    let parent = std.sys.Fs.resolve(dir) ?? { return false }
+    if parent == "/proc" || parent.starts_with("/proc/") || parent.starts_with("/dev/fd") { return false }
+    let st = std.sys.Fs.stat(path) ?? { return false }
+    if st.kind is .Symlink {
+        let link = std.sys.Fs.read_link(path) ?? { return false }
+        let target = std.path.join(parent,link)
+        let physical = std.sys.Fs.resolve(target) ?? { return false }
+        if physical != std.path.normalize(target) { return false }
+    }
+    let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? { return false }
+    target.kind is .File && (target.mode & 73) != 0 && target.file_id() == .Some(image)
+}
+
+fn inspection_program(program: str, root: str, image: std.sys.FileId) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if program.contains("/") { return same_image(std.path.join(root,program),image) }
+    if program != "bguard" { return false }
+    let path = std.sys.Env.var("PATH") ?? { return false }
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { return false }
+        let candidate = std.path.join(dir,program)
+        // Stop at the first entry, even on a broken link or permission error.
+        let _ = try { std.sys.Fs.stat(candidate)? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => return false
+        }
+        return same_image(candidate,image)
+    }
+    false
+}
+
+// Require a single literal invocation. Parsed argv alone loses the difference
+// between quoted text and expansion, and cannot prove prior shell state.
+fn literal_invocation(raw: str, argc: u64) -> bool {
+    let quote: u8 = 0
+    let words: u64 = 0
+    let start = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if quote == 0 && (b == ' ' || b == 9) { start = true; continue }
+        if start {
+            if b == '=' { return false }
+            words += 1
+            start = false
+        }
+        if quote != 0 && b == quote { quote = 0; continue }
+        if quote == 39 { continue }
+        if b == 36 || b == 96 || b == '\\' || b == '!' { return false }
+        if quote == '"' { continue }
+        if b == 39 || b == '"' { quote = b; continue }
+        if ident_byte(b,false) || b == '/' || b == '.' ||
+            b == '-' || b == '=' || b == ':' || b == '+' || b == '@' { continue }
+        return false
+    }
+    // The shell parser can consume control words without adding them to argv.
+    quote == 0 && words == argc
+}
+
+@derive(Copy)
+struct Inspection { cmd_at: u64 = 0, file_at: u64 = 0 }
+
+fn explain_operands(c: Command, root: str, p: Policy, e: ToolEvent) -> Inspection needs { std.sys.Fs, std.sys.Env } {
+    let a = c.argv
+    if a.len() < 3 || a[1] != "explain" || c.depth != 0 || c.dynamic ||
+        !c.assignments.is_empty() || !c.wrappers.is_empty() || !c.redirects.is_empty() ||
+        !literal_invocation(e.command,a.len()) { return Inspection {} }
+    let .Some(image) = p.image else { return Inspection {} }
+    let parsed = options(a.slice(1,a.len())) ?? { return Inspection {} }
+    if !inspection_program(a[0],root,image) { return Inspection {} }
+    parsed.inspection
+}

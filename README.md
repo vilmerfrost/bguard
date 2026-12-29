@@ -1,10 +1,14 @@
-# bguard v3.2.2
+# bguard v3.2.3
 
 ## Quick start for agents
 
 Start with `bguard explain --cmd 'git status' --json`. Use `bguard --version` to check the installed build and `bguard explain --help` for syntax. In managed repositories follow the local runner and approval rules. In other repositories, run the CLI directly. A missing command exits 2.
 
 `explain` inspects text without executing it. A blocked `check` returns 2. Claude `hook` and `dispatch` return 0 when they deliver a deny decision, so inspect the decision before acting.
+
+Inside a guarded shell, `bguard explain --cmd='cat .env' --json` can now run and report the simulated denial. Only the values of `explain --cmd` and `--file` (space or `=` form) skip the outer argument fence. The invocation must be a single literal command. Use an explicit path to the running binary or a trusted PATH whose first `bguard` entry identifies that binary. The hook and shell must share PATH and working directory semantics. Shell aliases and functions are outside the hook's view.
+
+Assignments, wrappers, substitutions, redirects and compound commands get no exception. A policy allow with `allow_secret_globs` cannot release other arguments to a program named `bguard`. Rules and escalations see the original arguments. The trace masks nested simulation values and returns an empty command list on secret denials. `--file` never reads the simulated file's contents. It can inspect metadata and reveal that a link points to a protected path. A fenced name alone does not prove that the file exists. `check` takes events on stdin and rejects both flags.
 
 Replay borrows records from the validated log. Nested objects can be checked without an extra copy. The hard denylist, policy precedence and host approval rules still apply.
 
@@ -81,7 +85,7 @@ printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' |
 
 Dispatch reads at most 1,048,576 bytes, normalizes the event and resolves its scope before loading policy. An invalid event, policy error, `--audit` failure, denial or deferral returns a provider denial and exit 0. An allowed event with no matching escalation prints the provider's allow response and exits 0. Both paths run entirely in Blood without starting a child.
 
-Only the first matching `[[escalate]]` launches the fallback. Each `--escalate-arg` supplies one literal argument in order. The command runs directly with the original stdin bytes and inherits the environment with `BGUARD_DISPATCHED=1` and `BGUARD_VERSION=3.2.2` set for the child. These replace stale values. The child environment must be valid UTF-8. Its stdout, stderr and exit code pass through unchanged. The fallback must implement the host's decision contract. A match without a command returns a deny with `dispatch_no_escalate_cmd`. A launch failure returns a deny with `dispatch_escalate_failed`. Both exit 0. Use `--audit FILE.jsonl` for the local decision. An escalation records the selected rule before launch. A failed launch adds a denial.
+Only the first matching `[[escalate]]` launches the fallback. Each `--escalate-arg` supplies one literal argument in order. The command runs directly with the original stdin bytes and inherits the environment with `BGUARD_DISPATCHED=1` and `BGUARD_VERSION=3.2.3` set for the child. These replace stale values. The child environment must be valid UTF-8. Its stdout, stderr and exit code pass through unchanged. The fallback must implement the host's decision contract. A match without a command returns a deny with `dispatch_no_escalate_cmd`. A launch failure returns a deny with `dispatch_escalate_failed`. Both exit 0. Use `--audit FILE.jsonl` for the local decision. An escalation records the selected rule before launch. A failed launch adds a denial.
 
 ```toml
 [[escalate]]
@@ -285,7 +289,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 94 unit tests and 66 torture checks cover seven dispatch adapters, 188 hostile cases, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 32 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
+Run the commands in [AGENTS.md](AGENTS.md). The 96 unit tests and 68 torture checks cover seven dispatch adapters, 188 hostile cases, 48 more denial cases for nested inspection, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 32 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
 
 ### Cold dispatch benchmark
 

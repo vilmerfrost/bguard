@@ -27,6 +27,8 @@ pub struct Escalation {
 }
 
 pub struct Policy {
+    // Supplied by the host only. No TOML or event field can set this.
+    image: Option<std.sys.FileId> = .None,
     // off marks a repository whose scope skips policy, as opposed to no policy.
     loaded: bool = false, off: bool = false, scope: str = "scope_on",
     escalations: Vec<Escalation> = [],
@@ -242,7 +244,7 @@ fn protected_operand(where: str, value: str) -> Verdict {
     deny("secret", "$where$label is fenced or links to a protected file. Use a public example file or a managed reference.")
 }
 
-fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent, payload: Inspection) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
     if !a.is_empty() && lower_ascii(base_name(a[0])) == "bgit" && a.contains("--no-fence") {
         return deny("secret","bgit --no-fence disables the bsafe secret fence. Remove --no-fence and keep the fence enabled.")
@@ -257,14 +259,16 @@ fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sy
     for env in c.assignments {
         if !safe_argument(root,env) { return protected_operand("Assignment",env) }
     }
-    for i in 0..a.len() {
+    if a.is_empty() { return Verdict {} }
+    if !safe_argument(root,a[0]) { return protected_operand("Argument 1",a[0]) }
+    let name = lower_ascii(base_name(a[0]))
+    for i in 1..a.len() {
+        if i == payload.cmd_at || i == payload.file_at { continue }
         let w = a[i]
-        if !safe_argument(root,w) && (i == 0 || !exempt_argument(p,e,cwd,c,root,w)) {
+        if !safe_argument(root,w) && (name == "bguard" || !exempt_argument(p,e,cwd,c,root,w)) {
             return protected_operand("Argument ${i + 1}",w)
         }
     }
-    if a.is_empty() { return Verdict {} }
-    let name = lower_ascii(base_name(a[0]))
     if a[0].contains("/") {
         if (try std.sys.Fs.resolve(std.path.join(root,a[0]))) is .Ok(real) {
             let alias = lower_ascii(base_name(real))
@@ -337,7 +341,10 @@ fn matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, r
     false
 }
 
-struct Destinations { base: str = "", written: Vec<Vec<Target>> = [] }
+struct Destinations {
+    base: str = "", written: Vec<Vec<Target>> = [],
+    inspection: Inspection = Inspection {},
+}
 
 fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     if e.cwd.len() > 4096 || !(bsafe.fence.check_path(fence(),e.cwd) is .Allow) { return deny("cwd","unsafe working directory") }
@@ -345,8 +352,9 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -
     if !(bsafe.fence.check_path(fence(),root) is .Allow) { return deny("cwd","unsafe working directory") }
     let file = marker_path(e.file_path,root) ?? e.file_path.clone()
     if (e.file_path != "" && !safe_path(root,file)) || (e.pattern != "" && !safe_path(file,e.pattern)) { return protected_operand("File or link",e.file_path) }
+    if cmds.len() == 1 { dest.inspection = explain_operands(cmds[0],root,p,e) }
     for c in cmds {
-        let v = hard(c,root,p,e)
+        let v = hard(c,root,p,e,dest.inspection)
         if v.action == "deny" { return v }
     }
     // Inspect both spellings, including links leading to a not-yet-created leaf.

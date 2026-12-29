@@ -186,6 +186,7 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     let unregistered = unregistered_dispatch(std.path.join(dir.path(),"unregistered")) ?? false
     let guarded = guarded_dispatch(std.path.join(dir.path(),"guarded")) ?? false
     let explained = explain_scopes(std.path.join(dir.path(),"explained")) ?? false
+    let inspection = inspection_cases(std.path.join(dir.path(),"inspection")) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names: Vec<str> = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
@@ -234,6 +235,10 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     results.push(guarded)
     names.push("four explain states and scope flag diagnostics")
     results.push(explained)
+    names.push("verified explain operands and protected arguments")
+    results.push(inspection)
+    names.push("explain CLI identity, inner denials and redaction")
+    results.push(inspection_cli() ?? false)
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

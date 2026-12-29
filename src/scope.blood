@@ -214,6 +214,12 @@ fn local_policy(mut dirs: Vec<str>, state: str, root: str) needs { std.sys.Fs } 
 }
 
 fn scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let p = load_scoped_policy(o,cwd)?
+    p.image = o.image
+    p
+}
+
+fn load_scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     if o.state == "" { return load_policies(o.policy,o.policy_dirs)? }
     let here = repo_scope(o.state,cwd)
     let status = here.status
