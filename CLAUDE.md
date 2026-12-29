@@ -35,4 +35,4 @@ blood build --release -o ./bguard
 bsynth scan --repo . --json
 ```
 
-Require zero lint findings, 68/68 unit tests, 44/44 torture checks, 20/20 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, over 1,000 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.
+Require zero lint findings, 69/69 unit tests, 44/44 torture checks, 20/20 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, over 1,000 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.

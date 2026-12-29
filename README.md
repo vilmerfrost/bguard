@@ -16,9 +16,24 @@ A local PreToolUse command and intent firewall for macOS and Linux. The CLI, par
 
 **A hook cannot provide an OS kernel sandbox.** A file or link can change after the check. A permitted tool can read other files through its configuration, plugins, aliases, a recursive directory walk or the code it runs. Pair the hook with macOS Seatbelt or Linux Bubblewrap, a trusted executable search path, restricted credentials and an independent approval step. Treat the hook process, its working directory, its policy, the host adapter and the reported event as trusted inputs to the enforcement boundary. Block on a missing response, malformed output, timeout or abnormal termination.
 
+## Local telemetry
+
+The CLI uses [btelemetry 0.1.0](https://github.com/vilmerfrost/btelemetry/tree/eadbecc12be38da4d1345de07addf2e2ac8194b0).
+Source builds need a C11 compiler for its peak RSS shim. The dependency has
+`.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
+the tool and a known command name, the project basename, elapsed time, peak RSS,
+stdout bytes, estimated tokens and exit code. It omits arguments, full paths and
+output content. An escalated child inherits stdout. Its writes are excluded from the guard’s byte count.
+
+Run `bloodtools stats --tool bguard` to read the local log. It defaults to
+`$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or `~/.cache/bloodtools/telemetry.jsonl`.
+Set `BLOODTOOLS_TELEMETRY_FILE` to a dedicated file in a trusted directory.
+Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
+`BLOODTOOLS_NO_TELEMETRY=1` to skip recording.
+
 ## Build
 
-Install Blood 0.0.26. `package.lock` pins `bsafe` with only the `.Fs` capability and the compiler's `toml` package.
+Install Blood 0.0.26 and a C11 compiler. `package.lock` pins `bsafe` with only the `.Fs` capability and the compiler's `toml` package.
 
 ```sh
 blood pkg fetch
@@ -203,7 +218,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 68 unit tests and 44 torture checks cover the seven provider formats, 188 hostile cases, over 1,000 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 20 policy cases.
+Run the commands in [AGENTS.md](AGENTS.md). The 69 unit tests and 44 torture checks cover the seven provider formats, 188 hostile cases, over 1,000 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 20 policy cases.
 
 ### Cold dispatch benchmark
 

@@ -370,9 +370,37 @@ test "usage denials name the refused flag without its value" {
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let a = std.os.args()
+// Count completed stdout writes at the CLI boundary. Forward every other
+// operation to the original host, including bounded reads and stderr.
+priv layer CountStdout(total: std.sync.Atomic<u64>): std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        let _ = total.fetch_add(bytes.len(), .Relaxed)
+    }
+    ..
+}
+
+// Never use a caller-supplied label, even for an unknown lowercase command.
+priv fn telemetry_command(args: Vec<str>) -> str {
+    if args.is_empty() { return "" }
+    match args[0] {
+        "--help" | "-h" => "help",
+        "--version" | "-V" => "version",
+        "check" => "check",
+        "hook" => "hook",
+        "dispatch" => "dispatch",
+        "explain" => "explain",
+        "replay" => "replay",
+        "test-policy" => "test-policy",
+        "torture-check" => "torture-check",
+        _ => "",
+    }
+}
+
+priv fn run_counted(a: Vec<str>, total: std.sync.Atomic<u64>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    provide { CountStdout(total) } {
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
             std.sys.Stdio.write_out("bguard 3.1.0\n") ?? { return 2 }
             return 0
@@ -390,6 +418,17 @@ pub fn main() -> u8 {
             return emit(deny("usage",usage_reason(a)),"auto","check")
         }
         run(o) ?? { emit(deny("io","operation failed"),o.provider,o.mode) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, btelemetry.TelemetrySys } {
+        let args = std.os.args()
+        let span = btelemetry.begin("bguard", telemetry_command(args))
+        let total = std.sync.Atomic.new(0u64)
+        let code = run_counted(args, total)
+        btelemetry.finish_with_bytes(span, total.load(.Relaxed), code)
+        code
     }
 }
 
@@ -427,5 +466,20 @@ test "exit-status and unknown variable expansions stay allowed" {
         assert status_cmd.action == "allow"
         let unknown_var = evaluate(ToolEvent { command: "echo $$SECRET_FILE", tool_name: "shell" }, p)
         assert unknown_var.action == "allow"
+    }
+}
+
+test "telemetry counts stdout bytes and only labels known commands" {
+    assert telemetry_command(["privateword"]) == ""
+    assert telemetry_command(["--version"]) == "version"
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let total = std.sync.Atomic.new(0u64)
+            std.sys.Stdio.Capture.feed_text(r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#)
+            assert run_counted(["hook", "--provider", "claude"], total) == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "{}\n"
+            assert total.load(.Relaxed) == 3
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
     }
 }
