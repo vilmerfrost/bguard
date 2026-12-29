@@ -1,0 +1,115 @@
+namespace bguard
+
+fn dispatch_names() -> Vec<str> {
+    ["claude","codex","antigravity","muse","droid","opencode","generic"]
+}
+
+// Exercise different envelopes, keeping spacing and the trailing CRLF for
+// the exact-byte forwarding check. All command text is inert fixture data.
+fn provider_event(provider: str, dir: str, value: str, file: bool) -> str {
+    let path = std.json.encode(dir)
+    let v = std.json.encode(value)
+    let tool = if file { "Write" } else { "Bash" }
+    let field = if file { "file_path" } else { "command" }
+    let body = match provider {
+        "codex" => if file { "\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":$v}" }
+            else { "\"tool_name\":\"exec_command\",\"tool_input\":{\"cmd\":$v}" },
+        "antigravity" => if file { "\"tool_name\":\"write_to_file\",\"tool_input\":{\"TargetFile\":$v}" }
+            else { "\"tool_name\":\"run_command\",\"tool_input\":{\"CommandLine\":$v}" },
+        "muse" => if file { "\"tool\":\"write\",\"args\":{\"path\":$v}" }
+            else { "\"tool\":\"exec\",\"args\":{\"cmd\":$v}" },
+        "droid" => if file { "\"tool_name\":\"Create\",\"tool_input\":{\"file_path\":$v}" }
+            else { "\"tool_name\":\"Execute\",\"tool_input\":{\"command\":$v}" },
+        "opencode" => if file { "\"tool\":\"write\",\"args\":{\"filePath\":$v}" }
+            else { "\"tool\":\"bash\",\"args\":{\"command\":$v}" },
+        "generic" => "\"tool\":\"$tool\",\"$field\":$v",
+        _ => "\"tool_name\":\"$tool\",\"tool_input\":{\"$field\":$v}",
+    }
+    " { \"cwd\":$path, $body }\r\n"
+}
+
+// Deliberately independent of the production encoder.
+fn expected_wire(provider: str, code: str, reason: str) -> str {
+    let allow = code == ""
+    if provider == "claude" && allow { return "{}\n" }
+    let action = if allow { "allow" } else { "deny" }
+    let rule = if allow { "default" } else { code.clone() }
+    if one(provider,["claude","droid","codex"]) {
+        let diagnostic = if allow { "" } else { "\"deny_code\":\"$code\",\"reason\":\"$reason\"," }
+        return "{${diagnostic}\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$action\",\"permissionDecisionReason\":\"$rule - $reason\"}}\n"
+    }
+    "{\"action\":\"$action\",\"rule\":\"$rule\",\"reason\":\"$reason\",\"deny_code\":\"$code\"}\n"
+}
+
+fn provider_dispatch(base: str, provider: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let repo = scope_fixture(base,provider)?
+    let record = "$base/state/$provider"
+    let marker = "$base/spawned"
+    let global = "$base/global.toml"
+    std.sys.write_text(global,"[[rules]]\nid='local'\nmatch_cmds=['vite']\naction='deny'\nreason='configure'\n[[escalate]]\nname='review'\nmatch_commands=['publish']")?
+    std.sys.write_text("$record/bguard.d/check.toml",r#"[[rules]]
+id = "state"
+match_write_targets = ["locked/**"]
+action = "deny"
+reason = "protected"
+"#)?
+    let args: Vec<str> = ["dispatch","--provider",provider.clone(),"--repo-state-dir","$base/state","--policy",global.clone(),
+        "--escalate-cmd","/usr/bin/tee","--escalate-arg",marker.clone()]
+    let hard = "rm targets protected data or uses a destructive operation. Check the target and use a scoped, reversible change."
+    for off in [true,false] {
+        if !off { std.sys.write_text("$record/profile.md","---\nstatus: on\n---\n")? }
+        for item in [("git status","","no denial matched"),("rm -rf /","destructive",hard.clone()),("npx vite","local","configure"),
+            ("locked/item","state","protected"),("echo ok >locked/item","state","protected")] {
+            let raw = provider_event(provider,repo,item.0,item.0 == "locked/item")
+            let out = cli_fixture(args,raw,base)?
+            let bypassed = off && item.1 != "destructive"
+            let wire = if bypassed { expected_wire(provider,"","no denial matched") } else { expected_wire(provider,item.1,item.2) }
+            if !successful(out) || out.stdout != wire || std.sys.Fs.exists(marker)? { return false }
+        }
+        let raw = provider_event(provider,repo,"publish",false)
+        if off {
+            let out = cli_fixture(args,raw,base)?
+            if !successful(out) || out.stdout != expected_wire(provider,"","no denial matched") || std.sys.Fs.exists(marker)? { return false }
+        } else {
+            let missing = "$base/absent"
+            let reference = std.sys.command("/bin/cat")
+            reference.args = [missing.clone()]
+            reference.env = .Some(["HOME=$base","GUARD_MODE=strict"])
+            let expected = std.sys.Process.run_status(reference)?
+            let proxy = args.slice(0,7)
+            proxy.push("--escalate-cmd")
+            proxy.push("/bin/cat")
+            proxy.push("--escalate-arg")
+            proxy.push("-")
+            proxy.push("--escalate-arg")
+            proxy.push(missing.clone())
+            let out = cli_fixture(proxy,raw,base)?
+            if expected.stderr == "" || expected.status == (std.sys.Exit.Code { code: 0 }) ||
+                out.status != expected.status || out.stdout != raw || out.stderr != expected.stderr { return false }
+        }
+    }
+    true
+}
+
+test "all seven dispatch adapters serialize clean allows and policy errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("wire")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let rules = tmp.join("rules.toml")?
+        std.sys.write_text(rules,"")?
+        for provider in dispatch_names() {
+            for missing in [false,true] {
+                let file = if missing { "$rules.missing" } else { rules.clone() }
+                let o = options(["dispatch","--provider","$provider","--policy",move file])?
+                provide { std.sys.Stdio.Capture } {
+                    std.sys.Stdio.CaptureControl.feed_text(provider_event(provider,tmp.path(),"git status",false))
+                    assert dispatch(o) == 0
+                    let expected = if missing { expected_wire(provider,"policy","missing or invalid policy") }
+                        else { expected_wire(provider,"","no denial matched") }
+                    assert std.sys.Stdio.CaptureControl.stdout_text()? == expected
+                    assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+                }
+            }
+        }
+    }
+}

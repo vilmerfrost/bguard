@@ -3,27 +3,44 @@ namespace dispatch_bench
 // Run from the checkout root after building ./bguard in release mode.
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
-        let cmd = std.sys.command("./bguard")
-        cmd.args = ["dispatch","--provider","claude","--policy","example.toml","--escalate-cmd","/bin/cat"]
-        cmd.timeout_ns = 10000000000
-        let event = r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#
-        let samples = Vec.new<u64>()
-        for _ in 0..50 {
-            let start = std.perf.now_ns()
-            let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
-            let sent = try child.write_all(event)
-            if !sent.is_ok() {
-                std.sys.IoChild.abort(move child)
-                fail std.sys.io(.Invalid,"dispatch stdin")
-            }
-            let out = std.sys.IoChild.close(move child)?
-            samples.push(std.perf.now_ns() - start)
-            if out.status != (std.sys.Exit.Code { code: 0 }) || out.stdout != "{}\n" || out.stderr != "" {
-                fail std.sys.io(.Invalid,"unexpected dispatch response")
-            }
-        }
-        samples.sort()
-        let median = (samples[24] + samples[25]) / 2
-        std.sys.Stdio.write_out("dispatch runs=50 median_ns=$median\n")?
+        let tmp = std.r#test.TempDir.with_prefix("dispatch-bench")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let repo = tmp.join("code/demo")?
+        let state = tmp.join("state")?
+        std.sys.Fs.make_dir_all("$repo/.git")?
+        std.sys.Fs.make_dir_all("$state/demo/bguard.d")?
+        std.sys.write_text("$state/demo/repo-path",repo)?
+        std.sys.write_text("$state/demo/profile.md","---\nstatus: on\n---\n")?
+        measure(repo,state,"scope")?
+        measure(repo,state,"example")?
     }
+}
+
+fn measure(repo: str, state: str, policy: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command("./bguard")
+    cmd.args = ["dispatch","--provider","claude","--repo-state-dir",state.clone(),"--escalate-cmd","/bin/cat"]
+    if policy == "example" {
+        cmd.args.push("--policy")
+        cmd.args.push("example.toml")
+    }
+    cmd.timeout_ns = 10000000000
+    let event = "{\"cwd\":${std.json.encode(repo)},\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}"
+    let samples = Vec.new<u64>()
+    for _ in 0..50 {
+        let start = std.perf.now_ns()
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+        let sent = try child.write_all(event)
+        if !sent.is_ok() {
+            std.sys.IoChild.abort(move child)
+            fail std.sys.io(.Invalid,"dispatch stdin")
+        }
+        let out = std.sys.IoChild.close(move child)?
+        samples.push(std.perf.now_ns() - start)
+        if out.status != (std.sys.Exit.Code { code: 0 }) || out.stdout != "{}\n" || out.stderr != "" {
+            fail std.sys.io(.Invalid,"unexpected dispatch response")
+        }
+    }
+    samples.sort()
+    let median = (samples[24] + samples[25]) / 2
+    std.sys.Stdio.write_out("dispatch runs=50 median_ns=$median policy=$policy\n")?
 }

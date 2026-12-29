@@ -5,6 +5,7 @@ pub struct Command {
     argv: Vec<str> = [],
     assignments: Vec<str> = [],
     redirects: Vec<str> = [],
+    writes: Vec<str> = [],
     redirect_ops: Vec<str> = [],
     wrapper_args: Vec<str> = [],
     wrappers: Vec<str> = [],

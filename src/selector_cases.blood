@@ -1,0 +1,88 @@
+namespace bguard
+
+priv fn selected(command: str, p: Policy) -> str needs { std.sys.Fs, std.sys.Env } {
+    evaluate(ToolEvent { command: command.clone() },p).rule
+}
+
+test "selectors unwrap launchers and keep exceptions local" {
+    provide { std.sys.Host } {
+        let p = policy_text(r#"[[rules]]
+id = "config"
+match_cmds = ["vite","serve"]
+unless_args_any = ["--config","build"]
+action = "deny"
+[[rules]]
+id = "scripts"
+match_cmd_globs = ["*deploy*.sh","infra/*.sh"]
+unless_exec_globs = ["infra/test/*.test.sh","infra/test/approve.sh"]
+action = "deny""#)?
+        let shell = policy_text("[[rules]]\nid='shell'\naction='deny'\nmatch_cmds=['bash']\nmatch_cmd_globs=['infra/*.sh']")?
+        assert selected("bash infra/start.sh",shell) == "shell"
+        assert selected("sh infra/start.sh",shell) == "default"
+        for prefix in ["sudo -u nobody env X=y","command","exec","nice -n 2","time","nohup",
+            "npx -y","bunx","pnpm dlx","yarn dlx","npm exec --","xargs -n 1","bash","sh","zsh","source","."] {
+            assert selected("$prefix /bin/vite",p) == "config"
+        }
+        for cmd in ["vite build","vite --config=local","npx vite --config local","bash infra/test/deploy.test.sh",
+            "source infra/test/approve.sh","echo deploy.sh","vite build && serve --config=x"] {
+            assert selected(cmd,p) == "default"
+        }
+        for cmd in ["npx vite; echo build","vite --config-file file","sh -c 'npx vite'","vite build && vite"] {
+            assert selected(cmd,p) == "config"
+        }
+        for cmd in ["xargs -I X sh ./infra/deploy.sh","bash -e infra/start.sh","cd infra; ./start.sh","zsh deploy-now.sh"] {
+            assert selected(cmd,p) == "scripts"
+        }
+    }
+}
+
+test "selectors combine exact and wildcard args with raw constraints" {
+    provide { std.sys.Host } {
+        let p = policy_text(r#"[[rules]]
+id = "publish"
+match_cmds = ["tool","host"]
+match_args_any = ["push","--site"]
+match_args_globs = ["*example.com*"]
+match_raw_contains = ["localhost:5173","public"]
+match_raw_globs = ["*--confirm*"]
+action = "defer""#)?
+        assert selected("tool --site=example.com public --confirm",p) == "publish"
+        assert selected("host push example.com localhost:5173 --confirm",p) == "publish"
+        for cmd in ["tool push example.com public","host push example.com --confirm","tool push; echo example.com public --confirm",
+            "tool push=example.com public --confirm","other push example.com public --confirm"] {
+            assert selected(cmd,p) == "default"
+        }
+    }
+}
+
+test "selectors distinguish mutation targets from read operands and descriptor duplication" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("targets")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path()
+        let p = policy_text(r#"[[rules]]
+id = "files"
+action = "deny"
+match_write_targets = ["~/.config/app/**","$HOME/.local/share/tool/**","state/**"]"#)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("HOME",home)
+            for tool in ["Write","Edit","MultiEdit","NotebookEdit","write_to_file","write_file","edit"] {
+                assert evaluate(ToolEvent { tool_name: tool.clone(), file_path: r#"$HOME/.config/app/item"# },p).rule == "files"
+            }
+            assert evaluate(ToolEvent { tool_name: "Read", file_path: "~/.config/app/item" },p).action == "allow"
+            for cmd in ["rm -f","cp old","mv old","ln -s old","rsync -a src","tee -a","truncate -s 0",
+                "sed -i 's/a/b/'","chmod 600","chown user","install src","echo x >","echo x >>","echo x >|",
+                "echo x &>","echo x &>>","echo x 2>&1 >","cat < input >"] {
+                assert selected("$cmd ~/.config/app/item",p) == "files"
+            }
+            for cmd in ["mv state/x out","cd state && tee x",r#"echo x > "$HOME/.local/share/tool/name""#,
+                "rm state/x","cp -t state source","install -d state/sub"] {
+                assert selected(cmd,p) == "files"
+            }
+            for cmd in ["cat","head","ls","cat <","echo 2>&1 <","sed -n 1p"] {
+                assert selected("$cmd ~/.config/app/item",p) == "default"
+            }
+            assert selected("cp state/file backup",p) == "default"
+        }
+    }
+}

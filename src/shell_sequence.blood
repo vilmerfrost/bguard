@@ -71,6 +71,7 @@ fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
         let raw = s[begin..i].clone()
         docs.push(HereDoc { delimiter: target.clone(), strip: op == "<<-", quoted: raw != target, shell: false })
     } else {
+        if sign == '>' || op == "<>" { c.writes.push(target.clone()) }
         c.redirects.push(target.clone())
         if op == "<<<" { body = target.clone() }
     }

@@ -1,0 +1,146 @@
+namespace bguard
+
+// Fs.resolve preserves missing suffixes. A scope proof requires an existing
+// directory and ordinary metadata files, even for the final component.
+fn physical_directory(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    if path == "" || path.len() > 4096 { fail Invalid {} }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? { fail Invalid {} }
+    if !(st.kind is .Dir) { fail Invalid {} }
+    std.sys.Fs.resolve(path) ?? { fail Invalid {} }
+}
+
+fn metadata_text(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let st = std.sys.Fs.stat(path) ?? { fail Invalid {} }
+    if !(st.kind is .File) || st.len > 65536 { fail Invalid {} }
+    let s = std.sys.Fs.read_text(path) ?? { fail Invalid {} }
+    if std.text.find_byte_in(s,0,s.len(),0) != s.len() { fail Invalid {} }
+    s
+}
+
+fn pointer_line(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let s = metadata_text(path)?.trim()
+    if s == "" || s.contains("\n") || s.contains("\r") { fail Invalid {} }
+    s
+}
+
+fn worktree_main(root: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let marker = std.path.join(root,".git")
+    let line = pointer_line(marker)?
+    if !line.starts_with("gitdir: ") { fail Invalid {} }
+    let target = line[8..].trim()
+    if target == "" { fail Invalid {} }
+    let gitdir = physical_directory(std.path.join(root,target))?
+    let trees = std.path.parent(gitdir) ?? { fail Invalid {} }
+    let git = std.path.parent(trees) ?? { fail Invalid {} }
+    if base_name(trees) != "worktrees" || base_name(git) != ".git" { fail Invalid {} }
+    let back = pointer_line(std.path.join(gitdir,"gitdir"))?
+    let backlink = std.path.join(gitdir,back)
+    let st = std.sys.Fs.stat(backlink) ?? { fail Invalid {} }
+    if !(st.kind is .File) || (std.sys.Fs.resolve(backlink) ?? "") != marker { fail Invalid {} }
+    std.path.parent(git) ?? { fail Invalid {} }
+}
+
+fn main_repo(path: str) -> str needs { std.sys.Fs } fails { Invalid } {
+    let root = physical_directory(path)?
+    loop {
+        let st = try { std.sys.Fs.stat(std.path.join(root,".git"))? } catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                let parent = std.path.parent(root) ?? { fail Invalid {} }
+                if parent == root || parent == "" { fail Invalid {} }
+                root = move parent
+                continue
+            },
+            _ => fail Invalid {}
+        }
+        if st.kind is .Dir { return root }
+        if st.kind is .File { return worktree_main(root)? }
+        fail Invalid {}
+    }
+}
+
+// Deliberately accept only a flat front matter mapping. Ambiguous values,
+// duplicate keys, indentation or an unfinished document never grant bypass.
+fn profile_off(s: str) -> bool {
+    let keys = Set.new<str>()
+    let first = true
+    let off = false
+    for line in s.lines() {
+        if first {
+            if line != "---" { return false }
+            first = false
+            continue
+        }
+        if line == "---" { return off }
+        if line.trim() == "" || line.trim().starts_with("#") { continue }
+        let colon = line.find(":") ?? { return false }
+        if colon == 0 { return false }
+        for i in 0..colon {
+            if !ident_byte(line.byte(i),i == 0) && !(i > 0 && line.byte(i) == '-') { return false }
+        }
+        let key = line[..colon].clone()
+        if !keys.insert(key.clone()) { return false }
+        let rest = line[colon + 1..].clone()
+        if !rest.starts_with(" ") && !rest.starts_with("\t") { return false }
+        let hash = rest.find("#") ?? rest.len()
+        if hash < rest.len() && rest.byte(hash - 1) != ' ' && rest.byte(hash - 1) != 9 { return false }
+        let value = rest[..hash].trim()
+        if value == "" { return false }
+        if value.starts_with("\"") {
+            if (try std.json.decode<str>(value)).is_err() { return false }
+        } else if value.starts_with("'") {
+            if value.len() < 2 || !value.ends_with("'") ||
+                value[1..value.len()-1].clone().replace("''","").contains("'") { return false }
+        } else {
+            // Stay inside the plain scalar subset. Reject YAML indicators,
+            // ambiguous nested values and control characters.
+            if "[]{}!&*|>%@\x60,?".contains(value[0..std.text.decode_char(value,0).len]) ||
+                value.ends_with(":") || value.contains(": ") || value.starts_with("- ") { return false }
+            for b in 0..value.len() { if value.byte(b) < 32 { return false } }
+        }
+        if key == "status" { off = value == "off" }
+    }
+    false
+}
+
+fn registered_off(state: str, root: str) -> bool needs { std.sys.Fs } {
+    if root == "" { return false }
+    let dir = std.path.join(state,base_name(root))
+    let st = std.sys.Fs.stat(dir) ?? { return false }
+    if !(st.kind is .Dir) { return false }
+    let saved = pointer_line(std.path.join(dir,"repo-path")) ?? { return false }
+    if !saved.starts_with("/") || (physical_directory(saved) ?? "") != root { return false }
+    profile_off(metadata_text(std.path.join(dir,"profile.md")) ?? "")
+}
+
+fn bypass(o: Options, root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for pair in o.ignore_off {
+        let eq = pair.find("=") ?? { return false }
+        if std.sys.Env.var(pair[..eq].clone()) is .Some(value) {
+            if value == pair[eq + 1..] { return false }
+        }
+    }
+    if !registered_off(o.state,root) { return false }
+    if o.project_env != "" {
+        if std.sys.Env.var(o.project_env) is .Some(path) {
+            let other = main_repo(path) ?? { return false }
+            if other != root && !registered_off(o.state,other) { return false }
+        }
+    }
+    true
+}
+
+fn scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    if o.state == "" { return load_policies(o.policy,o.policy_dirs)? }
+    let root = main_repo(cwd) ?? { return load_policies(o.policy,o.policy_dirs)? }
+    if bypass(o,root) { return Policy {} }
+    let dirs = o.policy_dirs.clone()
+    let dir = std.path.join(std.path.join(o.state,base_name(root)),"bguard.d")
+    let exists = std.sys.Fs.exists(dir) ?? { fail Invalid {} }
+    if exists { dirs.push(move dir) }
+    load_policies(o.policy,dirs)?
+}
+
+fn env_name(s: str) -> bool {
+    for i in 0..s.len() { if !ident_byte(s.byte(i),i == 0) { return false } }
+    s != ""
+}

@@ -60,6 +60,24 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
         } else if k == "allow_secret_glob" || k == "allow_secret_globs" {
             if !r.allow_secret_globs.is_empty() { fail Invalid {} }
             r.allow_secret_globs = if k == "allow_secret_glob" { [scalar(entry.value)?] } else { strings(entry.value)? }
+        } else if k == "match_cmds" {
+            r.match_cmds = strings(entry.value)?
+        } else if k == "match_cmd_globs" {
+            r.match_cmd_globs = strings(entry.value)?
+        } else if k == "match_args_any" {
+            r.match_args_any = strings(entry.value)?
+        } else if k == "match_args_globs" {
+            r.match_args_globs = strings(entry.value)?
+        } else if k == "match_raw_contains" {
+            r.match_raw_contains = strings(entry.value)?
+        } else if k == "match_raw_globs" {
+            r.match_raw_globs = strings(entry.value)?
+        } else if k == "unless_args_any" {
+            r.unless_args_any = strings(entry.value)?
+        } else if k == "unless_exec_globs" {
+            r.unless_exec_globs = strings(entry.value)?
+        } else if k == "match_write_targets" {
+            r.match_write_targets = strings(entry.value)?
         } else if k == "deny_if_env_equals" {
             r.deny_if_env_equals = env_pair(entry.value)?
         } else {
@@ -120,19 +138,31 @@ fn escalation(value: toml.Value) -> Escalation fails { Invalid } {
 
 fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
     let .Table { entries } = item else { fail Invalid {} }
-    let m = Map.new<str,str>()
+    // Validate fixtures even on live calls. Fill the event directly so each
+    // declared case costs one traversal and no intermediate lookup table.
+    let e = ToolEvent {}
+    let tool = ""
     for entry in entries {
-        if !one(entry.key, ["name","cmd","command","file","file_path","tool","cwd","expect","expected","expect_rule"]) { fail Invalid {} }
-        m.insert(entry.key.clone(),scalar(entry.value)?)
+        let v = scalar(entry.value)?
+        let key = entry.key
+        if key == "name" { continue }
+        if key == "cmd" || key == "command" {
+            if e.command != "" { fail Invalid {} }
+            e.command = move v
+        } else if key == "file" || key == "file_path" {
+            if e.file_path != "" { fail Invalid {} }
+            e.file_path = move v
+        } else if key == "expect" || key == "expected" {
+            if e.expected != "" { fail Invalid {} }
+            e.expected = move v
+        } else if key == "tool" { tool = move v }
+        else if key == "cwd" { e.cwd = move v }
+        else if key == "expect_rule" { e.expect_rule = move v }
+        else { fail Invalid {} }
     }
-    let cmd = pick(m, ["cmd","command"])?
-    let file = pick(m, ["file","file_path"])?
-    let expected = pick(m, ["expect","expected"])?
-    if !one(expected, ["deny","allow","defer","escalate"]) || (cmd == "" && file == "") { fail Invalid {} }
-    let tool = if cmd == "" { "file" } else { "shell" }
-    let e = ToolEvent { command: move cmd, file_path: move file, expected: move expected,
-        expect_rule: m.get("expect_rule") ?? "", cwd: m.get("cwd") ?? "." }
-    set_tool(mut e,m.get("tool") ?? tool.clone())?
+    if !one(e.expected, ["deny","allow","defer","escalate"]) || (e.command == "" && e.file_path == "") { fail Invalid {} }
+    if tool != "" { set_tool(mut e,tool)? }
+    else if e.command == "" { e.tool_name = "file" }
     e
 }
 

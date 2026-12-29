@@ -1,4 +1,4 @@
-# bguard v3.1.0
+# bguard v3.2.0
 
 ## Quick start for agents
 
@@ -8,9 +8,9 @@ Start with `bguard explain --cmd 'git status' --json`. Use `bguard --version` to
 
 Replay borrows records from the validated log. Nested objects can be checked without an extra copy. The hard denylist, policy precedence and host approval rules still apply.
 
-`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown flag or the flag without a value, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. Only `--policy-dir` and `--escalate-arg` are repeatable.
+`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown flag or the flag without a value, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. You can repeat `--policy-dir`, `--ignore-off-if-env` and `--escalate-arg`.
 
-**Zero-Friction Hard-Denylist**. All seven adapters now allow valid calls by default on every host and repository. Group A and explicit policy denials or deferrals still block calls. No command registration is required. Upgrading from v2 opens access to arbitrary tools, scripts, network requests and repository changes. Review host approvals and add any local restrictions before upgrading.
+**Zero-Friction Hard-Denylist**. All adapters allow valid calls by default on every host and repository. Group A and explicit policy denials or deferrals still block calls. No command registration is required. Upgrading from v2 opens access to arbitrary tools, scripts, network requests and repository changes. Review host approvals and add any local restrictions before upgrading.
 
 A local PreToolUse command and intent firewall for macOS and Linux. The CLI, parsers, rules, fixtures and tests use Blood 0.0.26, with 0% Python. bguard never executes an event.
 
@@ -70,7 +70,7 @@ The native reason starts with the denial code. For a separate `deny_code` field,
 
 ## Dispatch selected calls to a second hook
 
-Use `dispatch` for Claude PreToolUse events when a second hook only needs to see some calls. Configure a trusted executable and policy outside the writable workspace.
+Use `dispatch` for supported tool events when a second hook only needs to see some calls. Configure a trusted executable and policy outside the writable workspace.
 
 ```sh
 printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' |
@@ -79,7 +79,7 @@ printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' |
 ./bguard explain --tool Edit --file config/settings.toml --policy example.toml --json
 ```
 
-Dispatch reads at most 1,048,576 bytes, then loads policy and evaluates the normal firewall. An invalid event, policy error, audit failure, denial or deferral returns a Claude deny and exit 0. An allowed event with no matching escalation prints `{}` and exits 0. Both paths run entirely in Blood without starting a child.
+Dispatch reads at most 1,048,576 bytes, normalizes the event and resolves its scope before loading policy. An invalid event, policy error, audit failure, denial or deferral returns a provider denial and exit 0. An allowed event with no matching escalation prints the provider's allow response and exits 0. Both paths run entirely in Blood without starting a child.
 
 Only the first matching `[[escalate]]` launches the fallback. Each `--escalate-arg` supplies one literal argument in order. The command runs directly with the inherited environment and the original stdin bytes. Its stdout, stderr and exit code pass through unchanged. The fallback must implement the host's decision contract. A match without a command returns a deny with `dispatch_no_escalate_cmd`. A launch failure returns a deny with `dispatch_escalate_failed`. Both exit 0. Use `--audit FILE.jsonl` for the local decision. An escalation records the selected rule before launch. A failed launch adds a denial.
 
@@ -128,7 +128,7 @@ printf '%s\n' '{"command":"git status","expected":"allow"}' > events.jsonl
 
 ## Hook formats
 
-Prefer an explicit `--provider` when the host is known. The default `auto` uses discriminators when present. Several hosts send indistinguishable payloads. An explicit provider selects the response format and rejects a conflicting provider field.
+`hook` and `dispatch` require `--provider` with one of the first seven names below, in lowercase. Cursor and MCP remain available in `check` and `replay`. In these two modes the default `auto` uses discriminators when present. Several hosts send indistinguishable payloads. An explicit provider selects the response format and rejects a conflicting provider field.
 
 | Provider | Representative input | Decision output |
 | --- | --- | --- |
@@ -137,14 +137,39 @@ Prefer an explicit `--provider` when the host is known. The default `auto` uses 
 | Antigravity | `run_command` with `CommandLine`, file tools with `Path` | action, rule and reason |
 | Muse | `tool` with nested `args.cmd` or `args.path` | action, rule and reason |
 | [Factory Droid](https://docs.factory.com/harness/hooks) | Execute or Read under `tool_input` | PreToolUse permissionDecision |
+| OpenCode | `tool: "bash"` with `args.command` or `tool: "write"` with `args.filePath` | action, rule, reason and deny_code |
+| Generic | `{"command":"git status"}` or `{"tool":"Write","file_path":"out"}` | action, rule, reason and deny_code |
 | [Cursor](https://cursor.com/docs/agent/hooks) | `preToolUse` with `tool_input`, or `beforeShellExecution` with `command` | `{}` on passthrough, `permission: "deny"` with `user_message` and `agent_message` on block |
 | MCP | `tools/call` params, `mcp__server__tool` or `call_mcp_tool` with ServerName, ToolName and Arguments | action, rule and reason |
 
-For Claude Code and Cursor, a successful check prints `{}` and exits 0. This leaves approval to the host, including for `git push origin main` and edits to Git hooks or agent settings. Even a matching local `allow` rule emits no permission grant. Whether the host prompts depends on its own settings. With `check`, both `deny` and `defer` block the live call and exit 2. The direct Claude `hook` mode uses exit 0 for a delivered decision. A host may use stderr for exit 2. Firewall decisions remain visible in replay and `explain`. Dispatch audit records and policy tests also distinguish escalation.
+For Claude Code and Cursor, a successful check prints `{}` and exits 0. This leaves approval to the host, including for `git push origin main` and edits to Git hooks or agent settings. Even a matching local `allow` rule emits no permission grant. Whether the host prompts depends on its own settings. With `check`, both `deny` and `defer` block the live call and exit 2. For a delivered decision, `hook` and `dispatch` exit 0. Codex and Droid receive a PreToolUse allow or deny. Dispatch includes top-level `deny_code` and `reason` on PreToolUse blocks. Receipt adapters return `{"action":"allow","rule":"default","reason":"no denial matched","deny_code":""}` for an ordinary allow. A deferral on these adapters returns a denial with `deferred: true`. OpenCode and generic consumers must translate the receipt into their host's approval flow. A host may use stderr for exit 2. Firewall decisions remain visible in replay and `explain`. Dispatch audit records and policy tests also distinguish escalation.
 
 These are local adapter contracts tested with fixtures. The build does not install hooks or verify a live client. MCP requires a host that enforces the decision before invoking a tool. For generic output, require an explicit `action` of `allow` and exit 0. A deferred live operation is blocked. The Codex and Droid adapters still emit explicit native permissions. Configure independent approvals for them.
 
 The JSON parser checks the entire document, including nested metadata, and compares decoded keys. It rejects duplicates, ambiguous command or path fields, unknown tools, input over 1 MiB, nesting over 48 and more than 4096 keys per object. Malformed input never falls through to a default allow.
+
+## Repository scope
+
+```sh
+printf '%s\n' '{"cwd":"/work/demo","command":"git status"}' |
+  ./bguard dispatch --provider generic --policy-dir /etc/bguard/global.d \
+    --repo-state-dir /etc/bguard/repos --project-env PROJECT_ROOT \
+    --ignore-off-if-env STRICT=1 --ignore-off-if-env MODE=review
+```
+
+The same three scope options work with `hook`, `explain` and `test-policy`. Without a state directory, policy loading stays unchanged. Use a trusted state directory and trusted event metadata. The hook starts from the event's `cwd`, or the process directory when omitted. Explain uses the process directory. Policy tests discover cases there and evaluate each with its declared `cwd`.
+
+bguard resolves the physical directory and walks up to the nearest `.git`. A linked worktree must name an existing `.git/worktrees/NAME` directory whose `gitdir` points back to the worktree's own `.git` file. No Git or shell process runs. For a main checkout at `/work/demo`, put the absolute path on one line in `/etc/bguard/repos/demo/repo-path`. Set `/etc/bguard/repos/demo/profile.md` to a flat YAML header such as
+
+```yaml
+---
+status: off  # use built-in blocks only
+---
+```
+
+Bypass requires a physical path match and a single plain `status: off` inside closed front matter. Missing, ambiguous or unsupported metadata keeps policy active. If the named project variable is set, its directory must also qualify. Any matching `--ignore-off-if-env NAME=VALUE` keeps policy active. Off skips all policy files, directories and escalation. Built-in denials and audit still apply.
+
+Otherwise, bguard loads the explicit policy, global directories in order, then `/etc/bguard/repos/demo/bguard.d/*.toml` when present. Keep repository basenames unique in the state directory. A missing registration cannot grant bypass. A malformed policy blocks the event.
 
 ## Policy and limits
 
@@ -177,6 +202,23 @@ Inspection is static. It does not execute event text, expand filesystem globs, r
 ### Local rules
 
 See [example.toml](example.toml) for runnable rules and cases. Each `[[rules]]` needs a unique `id` and an `action`. Optional selectors are conjunctive. `match_tool` matches the normalized tool name, `match_cmd` the executable basename (also wrapper names for deny and defer), `match_exec` the executable path and `match_arg` one complete argument. `match_path_glob` uses bsafe's case-insensitive segment rules on file paths, Glob patterns, command words, assignments, wrapper arguments and redirects. A built-in secret denial does not count as a selector match. A single star stays in a segment and a double star crosses segments. Omitted selectors match everything. An optional `reason` is returned to the caller. Any hard denial wins. Across all commands a custom deny outranks defer, which outranks allow. An allow rule may label a command or grant the narrow key exception below. A matching deny or defer still wins.
+
+### Command and write selectors
+
+Each field accepts a nonempty string array. Alternatives within one field are OR. All match fields must agree on the same parsed invocation. Either exception skips that invocation only. A second command can still trigger the rule. The original singular selectors remain available. A launcher name can be combined with a script glob, as in `match_cmds = ["bash"]` and `match_cmd_globs = ["infra/*.sh"]`.
+
+| Field | Example and meaning |
+| --- | --- |
+| `match_cmds` | `["vite","serve"]` matches the effective basename after launchers such as `env`, `sudo`, `npx`, `bunx`, `pnpm dlx`, `yarn dlx` or `npm exec`. |
+| `match_cmd_globs` | `["*deploy*.sh","infra/*.sh"]` checks the executable or script, including shell, source, dot and xargs forms. |
+| `match_args_any` | `["login","--site"]` matches a whole argument or a flag with an attached value such as `--site=demo`. |
+| `match_args_globs` | `["*example.com*"]` matches a parsed argument. |
+| `match_raw_contains`, `match_raw_globs` | Match a literal substring or a whole-command wildcard pattern against the original command, including quotes. |
+| `unless_args_any` | `["build","--config"]` skips the invocation on an argument or flag match. |
+| `unless_exec_globs` | `["infra/test/*.test.sh"]` skips matching resolved scripts or executables. |
+| `match_write_targets` | `["~/.config/app/**","$HOME/.local/share/tool/**"]` checks mutation paths, including output redirects. |
+
+Text patterns support `*` and `?`. Path patterns use `*` within a component and `**` across directories. Bare command names match by basename. They never inherit a path exception from a same-named file in the checkout. Use `--tool Write --file PATH` to simulate a write with explain. Write, Edit, MultiEdit, NotebookEdit and their supported provider aliases count as mutations. Shell output redirects include `>`, `>>`, `>|`, `&>` and `&>>`. The selector recognizes `rm`, `cp`, `mv`, `ln`, `rsync`, `tee`, `truncate`, `sed -i`, `chmod`, `chown` and `install`. A read with `cat`, `head` or `ls` alone does not count. This static inspection cannot predict arbitrary program side effects.
 
 ### Pass a key path to a trusted command
 
@@ -218,7 +260,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 69 unit tests and 44 torture checks cover the seven provider formats, 188 hostile cases, over 1,000 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 20 policy cases.
+Run the commands in [AGENTS.md](AGENTS.md). The 77 unit tests and 52 torture checks cover seven dispatch adapters, 188 hostile cases, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 28 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
 
 ### Cold dispatch benchmark
 
@@ -229,9 +271,9 @@ Build the release binary first. From the repository root run
 ./dispatch-bench
 ```
 
-The Blood harness starts 50 fresh `./bguard dispatch --provider claude --policy example.toml --escalate-cmd /bin/cat` processes. It pipes a Claude Bash event for `git status` and requires exit 0, exactly `{}` followed by LF and empty stderr. The median in nanoseconds includes spawn through exit. Timing depends on host load and filesystem state.
+The Blood harness runs two batches of 50 fresh processes. Both run `./bguard dispatch --provider claude --repo-state-dir DIR --escalate-cmd /bin/cat` against a temporary registered repository with an active profile and empty local policy directory. The first measures scope alone. The second adds `--policy example.toml`, including validation of its 28 cases. Each run pipes a Claude Bash event for `git status` and requires exit 0, exactly `{}` followed by LF and empty stderr. The median in nanoseconds includes spawn through exit. Timing depends on host load and filesystem state.
 
-## Release measurements
+## Historical replay measurements
 
 Replay 16,000 synthetic Claude Bash events for `git status` with `--policy example.toml --json`. Both builds used Blood 0.0.26. Each cell gives the median of seven runs from 3.0.0 to 3.1.0. Wall time includes process launch and the timing utility. Peak RSS comes from `/usr/bin/time -l` on macOS and GNU time on Linux.
 

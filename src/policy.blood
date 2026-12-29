@@ -1,6 +1,15 @@
 namespace bguard
 
 pub struct Rule {
+    match_cmds: Vec<str> = [],
+    match_cmd_globs: Vec<str> = [],
+    match_args_any: Vec<str> = [],
+    match_args_globs: Vec<str> = [],
+    match_raw_contains: Vec<str> = [],
+    match_raw_globs: Vec<str> = [],
+    unless_args_any: Vec<str> = [],
+    unless_exec_globs: Vec<str> = [],
+    match_write_targets: Vec<str> = [],
     id: str = "", action: str = "", reason: str = "", deny_code: str = "",
     exec: str = "", allow_secret_globs: Vec<str> = [],
     cmd: str = "", arg: str = "", tools: Vec<str> = [], globs: Vec<str> = [],
@@ -283,6 +292,7 @@ fn matches(r: Rule, e: ToolEvent, c: Command, resolved: str) -> bool needs { std
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
         if !found && (r.action == "allow" || !c.wrapper_args.contains(r.arg)) { return false }
     }
+    if !rich_matches(r,e,c) { return false }
     if r.globs.is_empty() { return true }
     for pattern in r.globs {
         if glob_matches(pattern,e.file_path) || glob_matches(pattern,e.pattern) || glob_matches(pattern,resolved) { return true }

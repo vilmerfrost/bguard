@@ -120,7 +120,7 @@ fn mutations() -> bool needs { std.sys.Fs, std.sys.Env } {
             if evaluate(e,Policy {}).action != "deny" { return false }
         }
     }
-    count >= 1000
+    count == 3163
 }
 
 fn harmless() -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -171,10 +171,15 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     let linked = linked_keys(std.path.join(dir.path(),"link-tests")) ?? false
     let layers = layered_cases(dir.path()) ?? false
     let cli = layered_cli(dir.path()) ?? false
+    let scope = scope_cases(std.path.join(dir.path(),"scope")) ?? false
+    let adapters = Vec.new<bool>()
+    for provider in dispatch_names() {
+        adapters.push(provider_dispatch(dir.path(),provider) ?? false)
+    }
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
-    let names = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
-        "input integrity","secret links","audit link","mutations","harmless commands","provider parity",
+    let names: Vec<str> = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
+        "input integrity","secret links","audit link","3,163 mutations","harmless commands","provider parity",
         "hook passthrough","positional gh verbs","60 everyday commands","policy precedence","external program options",
         "policy directory","tool and path selectors","marker files","environment predicates","denial codes","Claude hook exit and JSON",
         "dispatch allow","dispatch block","dispatch forwarding","dispatch errors","dispatch diagnostics",
@@ -182,11 +187,15 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
         "literal loops","output substitutions","gh api methods",
         "scoped key arguments","secret isolation","secret symlinks and hardlinks","invalid exemptions",
         "layered policy validation","repeatable policy CLI","Zero-Friction Everyday Dev Suite","Group A denial codes"]
-    let results = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,integrity(),fs.1,fs.2,mutations(),harmless(),parity(),
+    let results: Vec<bool> = [corpus(),quotes(),compound(),duplicates(),malformed(),fs.0,integrity(),fs.1,fs.2,mutations(),harmless(),parity(),
         passthrough(),forge_verbs(),routine_commands()?,trusted_extensions(),program_options(),
         modules,paths,markers,env_conditions() ?? false,code_cases() ?? false,direct_cases() ?? false,
         clean,blocked_calls,forwarded,errors,diagnostics,reported,homes,programs,script_cases(),variables,
         loop_cases(),output_cases(),api_cases(),keys,rejected,linked,invalid_exemptions(),layers,cli,frictionless(),hard_cases()]
+    names.push("physical repo scope and environment overrides")
+    results.push(scope)
+    for provider in dispatch_names() { names.push("dispatch $provider") }
+    for result in adapters { results.push(result) }
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

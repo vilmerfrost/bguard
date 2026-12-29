@@ -18,7 +18,7 @@ fn one(s: str, choices: [str]) -> bool {
 }
 
 fn valid_provider(s: str) -> bool {
-    one(s, ["auto", "claude", "codex", "antigravity", "muse", "droid", "cursor", "mcp"])
+    one(s, ["auto", "claude", "codex", "antigravity", "muse", "droid", "cursor", "mcp", "opencode", "generic"])
 }
 
 // skip_value validates the grammar. Walk every container too, including ignored
@@ -109,7 +109,7 @@ fn envelope(raw: str, mut e: ToolEvent, depth: u64) fails { Invalid, std.json.Ba
     let m = object_fields(raw)?
     let name = string_value(pick(m, ["tool_name","toolName","ToolName","tool","name"])?)?
     if name.starts_with("mcp__") && e.provider == "auto" { e.provider = "mcp" }
-    let cwd = string_value(pick(m, ["cwd","Cwd","WorkingDirectory","working_directory","workdir"])?)?
+    let cwd = string_value(pick(m, ["cwd","Cwd","WorkingDirectory","working_directory","workdir","directory"])?)?
     let provider = string_value(pick(m, ["provider"])?)?
     if provider != "" {
         if !valid_provider(provider) || (e.provider != "auto" && e.provider != provider) { fail Invalid {} }

@@ -1,10 +1,10 @@
-# bguard maintenance v3.1.0
+# bguard maintenance v3.2.0
 
 Build with Blood 0.0.26. Check `bguard --version`, `bguard explain --help` and `bguard explain --cmd 'git status' --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
 Replay borrows records from the validated log. Nested objects can be checked without an extra copy. The hard denylist, policy precedence and host approval rules still apply.
 
-`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown flag or the flag without a value, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. Only `--policy-dir` and `--escalate-arg` are repeatable.
+`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown flag or the flag without a value, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. You can repeat `--policy-dir`, `--ignore-off-if-env` and `--escalate-arg`.
 
 Rule #1 is to run `blood guide` before editing Blood code. Read `blood guide std`, `blood guide packages`, `blood guide ffi` and `blood guide list`. Inspect the symbols with `blood show` and `blood map --hotspots`.
 
@@ -14,9 +14,15 @@ Preserve the pinned bsafe revision and the local dependency setup in README.md. 
 
 Keep the CLI exit contracts separate. `check` exits 2 on a block. `hook --provider claude` exits 0 after writing a native deny decision. Claude and Cursor allows must remain `{}`. Load the explicit policy file first. Append each repeatable `--policy-dir` in CLI order and sort fragments within it. Share ID checks and limits across all files. Reject malformed files, duplicate IDs and links. Keep marker and environment predicates free of subprocesses. Preserve the bsafe fence and hard command blocks before policy allows. Keep denial codes in diagnostic and audit JSON.
 
+Use `hook` and `dispatch` with an explicit provider from `claude`, `codex`, `antigravity`, `muse`, `droid`, `opencode` and `generic`. Preserve the existing Cursor and MCP adapters for check and replay. See README for the wire contracts. Only a selected escalation may use the process service.
+
 For `dispatch --provider claude`, read up to 1 MiB before loading policy. Run the firewall first. Emit a native deny on a block or error and `{}` on an unmatched allow. Neither may start a child. Only the first matching `[[escalate]]` can start the configured command. Use direct argv, forward the original stdin and both output streams unchanged, and preserve the exit code. Keep `explain --tool` and `test-policy` on the same routing logic without launching a hook.
 
-Preserve the Zero-Friction Hard-Denylist on all seven providers, hosts and repositories. Allow valid events by default. Keep the bsafe secret fence, forced or deleting Git push checks, GitHub credential and admin-merge checks and catastrophic filesystem checks in front of policy. Explicit denies outrank defers, then allows. A regular gh pr merge passes here. Host approval or dispatch escalation controls user authorization.
+Preserve the Zero-Friction Hard-Denylist on all providers, hosts and repositories. Allow valid events by default. Keep the bsafe secret fence, forced or deleting Git push checks, GitHub credential and admin-merge checks and catastrophic filesystem checks in front of policy. Explicit denies outrank defers, then allows. A regular gh pr merge passes here. Host approval or dispatch escalation controls user authorization.
+
+Run `bguard explain --cmd 'npx vite' --repo-state-dir /etc/bguard/repos --project-env PROJECT_ROOT --ignore-off-if-env STRICT=1 --json` to check scope. Resolve the event directory and verify worktree backlinks before trusting an absolute repo-path and closed profile. An off profile skips policy and escalation only when both applicable roots qualify and no override matches. Keep the hard denylist active. Otherwise append the repo's bguard.d after global directories. Keep scope discovery free of subprocesses.
+
+Exercise `match_cmds = ["vite"]` with `unless_args_any = ["build", "--config"]` on the same invocation. Keep raw text separate from parsed arguments and resolved scripts. Check `match_write_targets = ["state/**"]` with both `tee state/file` and `cat state/file`. Never classify an input redirect as a write.
 
 Extract nested commands, wrappers, shell heredocs, redirects and literal assignments without running event text. Inspect each loop iteration and the original and resolved paths, including parent paths. Unknown variables remain symbolic. Keep arbitrary programs, everyday Git and GitHub API calls, normal removal and permission changes available. Add paired cases to src/dev_cases.blood or src/shell_cases.blood when changing these rules.
 
@@ -31,8 +37,8 @@ blood test
 blood build --release -o ./bguard
 ./bguard --version
 ./bguard torture-check --all
-./bguard test-policy example.toml --json
+./bguard test-policy --policy example.toml --json
 bsynth scan --repo . --json
 ```
 
-Require zero lint findings, 69/69 unit tests, 44/44 torture checks, 20/20 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, over 1,000 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.
+Require zero lint findings, 76/77 unit tests, 52/52 torture checks, 28/28 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, 3,163 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Check 45 verifies physical repo scope. Checks 46–52 run one release-binary dispatch matrix per provider, including exact wire output, routing and bypass. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.

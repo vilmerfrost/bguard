@@ -1,0 +1,114 @@
+namespace bguard
+
+fn scope_fixture(base: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let repo = "$base/code/$name"
+    let record = "$base/state/$name"
+    std.sys.Fs.make_dir_all("$repo/.git")?
+    std.sys.Fs.make_dir_all("$repo/sub")?
+    std.sys.Fs.make_dir_all("$record/bguard.d")?
+    std.sys.write_text("$record/repo-path","$repo\n")?
+    std.sys.write_text("$record/profile.md","---\nname: demo\nstatus: off   # intentional\n---\n")?
+    repo
+}
+
+test "scope requires a single closed status mapping" {
+    assert profile_off("---\n# test\nstatus: off  # quiet\n---\nnotes")
+    for s in ["","status: off","---\nstatus: off","---\nstatus: off\nstatus: on\n---",
+        "---\nstatus: off#bad\n---","---\n status: off\n---","---\nstatus: off\nbroken\n---",
+        "---\nstatus: off\nkey: [\n---","---\nstatus: on\n---\nstatus: off",
+        "  ---\nstatus: off\n---","---\nstatus: off\nother: \"bad\"text\"\n---"] {
+        assert !profile_off(s)
+    }
+}
+
+fn scope_cases(base: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Invalid } {
+    let repo = scope_fixture(base,"demo")?
+    let other = scope_fixture(base,"other")?
+    let state = "$base/state"
+    let record = "$state/demo"
+    let root = physical_directory(repo)?
+    let linked = "$base/linked"
+    let gitdir = "$repo/.git/worktrees/linked"
+    std.sys.Fs.make_dir_all(gitdir)?
+    std.sys.Fs.make_dir_all(linked)?
+    std.sys.Fs.symlink(repo,"$base/alias")?
+    if main_repo("$base/alias/sub")? != root || !registered_off(state,root) { return false }
+    std.sys.write_text("$linked/.git","gitdir: ../code/demo/.git/worktrees/linked\n")?
+    if (try main_repo(linked)).is_ok() { return false }
+    std.sys.write_text("$gitdir/gitdir","$other/.git\n")?
+    if (try main_repo(linked)).is_ok() { return false }
+    std.sys.write_text("$gitdir/gitdir","$linked/.git\n")?
+    if main_repo(linked)? != root { return false }
+    for saved in ["../code/demo",other.clone(),"$repo/missing"] {
+        std.sys.write_text("$record/repo-path",saved)?
+        if registered_off(state,root) { return false }
+    }
+    std.sys.write_text("$record/repo-path","$base/alias")?
+    let o = options(["dispatch","--provider","generic","--repo-state-dir",state.clone(),
+        "--project-env","PROJECT_ROOT","--ignore-off-if-env","FIRST=1","--ignore-off-if-env","STRICT=1"])?
+    provide { std.sys.Env.Test } {
+        if !bypass(o,root) { return false }
+        std.sys.Env.TestControl.set("PROJECT_ROOT","$base/missing")
+        if bypass(o,root) { return false }
+        std.sys.Env.TestControl.set("PROJECT_ROOT",other)
+        if !bypass(o,root) { return false }
+        std.sys.write_text("$state/other/profile.md","---\nstatus: on\n---\n")?
+        if bypass(o,root) { return false }
+        std.sys.Env.TestControl.set("PROJECT_ROOT",linked)
+        if !bypass(o,root) { return false }
+        std.sys.Env.TestControl.set("STRICT","1")
+        !bypass(o,root)
+    }
+}
+
+test "scope checks physical paths, worktree backlinks and both environment conditions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scope")?
+        defer std.r#test.TempDir.close(move tmp)?
+        assert scope_cases(tmp.path())?
+    }
+}
+
+test "scope rejects ambiguous flags" {
+    let invalid: Vec<Vec<str>> = [["test-policy","one","--policy","two"],["explain","--cmd","ls","--project-env","PROJECT"],
+        ["hook","--provider","generic","--repo-state-dir","dir","--ignore-off-if-env","BAD"],
+        ["dispatch","--provider","claude","--repo-state-dir","dir","--project-env","=bad"]]
+    for args in invalid {
+        assert (try options(args)).is_err()
+    }
+}
+
+test "scope skips invalid policy only when off and appends local rules last" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("scope-order")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let repo = scope_fixture(base,"demo")?
+        let state = "$base/state"
+        let global = "$base/global"
+        let local = "$state/demo/bguard.d"
+        let o = options(["test-policy","--policy","$base/first.toml","--policy-dir",global.clone(),
+            "--repo-state-dir",state.clone()])?
+        let samples = Vec.new<u64>()
+        for _ in 0..50 {
+            let start = std.perf.now_ns()
+            let p = scoped_policy(o,"$repo/sub")?
+            samples.push(std.perf.now_ns() - start)
+            assert !p.loaded
+        }
+        samples.sort()
+        let median = (samples[24] + samples[25]) / 2
+        std.sys.Stdio.write_out("repo scope runs=50 median_ns=$median\n")?
+        std.sys.write_text("$state/demo/profile.md","---\nstatus: off\n")?
+        assert (try scoped_policy(o,repo)).is_err()
+        std.sys.Fs.make_dir_all(global)?
+        std.sys.write_text("$base/first.toml","[[rules]]\nid='first'\naction='deny'")?
+        std.sys.write_text("$global/global.toml","[[rules]]\nid='global'\naction='deny'")?
+        std.sys.write_text("$local/local.toml","[[rules]]\nid='local'\naction='deny'")?
+        let active = scoped_policy(o,repo)?
+        assert active.rules.len() == 3
+        assert active.rules[0].id == "first" && active.rules[1].id == "global" && active.rules[2].id == "local"
+        std.sys.write_text("$local/local.toml","[[rules]]\nid='global'\naction='allow'")?
+        assert (try scoped_policy(o,repo)).is_err()
+    }
+}

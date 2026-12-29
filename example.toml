@@ -1,4 +1,4 @@
-# bguard v3.1.0 — Zero-Friction Hard-Denylist
+# bguard v3.2.0 — Zero-Friction Hard-Denylist
 # All seven providers allow ordinary commands by default. These local rules add restrictions.
 
 [[rules]]
@@ -156,3 +156,70 @@ expect_rule = "admin-merge"
 cmd = "gh auth token"
 expect = "deny"
 expect_rule = "gh-secret"
+
+# Conditions within a rule apply to the same parsed command.
+[[rules]]
+id = "configure-dev"
+action = "deny"
+match_cmds = ["vite"]
+unless_args_any = ["--config", "build"]
+reason = "Pass the project configuration or use the build command."
+
+[[rules]]
+id = "deployment-script"
+action = "deny"
+match_cmd_globs = ["*deploy*.sh", "infra/*.sh"]
+unless_exec_globs = ["infra/test/*.test.sh", "infra/test/approve.sh"]
+
+[[rules]]
+id = "public-site"
+action = "defer"
+match_cmds = ["site"]
+match_args_any = ["link", "push"]
+match_args_globs = ["*example.com*"]
+match_raw_contains = ["--public"]
+match_raw_globs = ["*--confirm*"]
+
+[[rules]]
+id = "app-settings"
+action = "deny"
+match_write_targets = ["~/.config/app/**", "$HOME/.local/share/tool/**"]
+reason = "Use the settings editor."
+
+[[tests]]
+cmd = "npx vite"
+expect = "deny"
+expect_rule = "configure-dev"
+
+[[tests]]
+cmd = "npm exec -- vite --config=local"
+expect = "allow"
+
+[[tests]]
+cmd = "bash infra/deploy.sh"
+expect = "deny"
+expect_rule = "deployment-script"
+
+[[tests]]
+cmd = "sh infra/test/deploy.test.sh"
+expect = "allow"
+
+[[tests]]
+cmd = "site link example.com --public --confirm"
+expect = "defer"
+expect_rule = "public-site"
+
+[[tests]]
+cmd = "echo settings >> ~/.config/app/options"
+expect = "deny"
+expect_rule = "app-settings"
+
+[[tests]]
+tool = "Edit"
+file = "~/.config/app/options"
+expect = "deny"
+expect_rule = "app-settings"
+
+[[tests]]
+cmd = "cat ~/.config/app/options"
+expect = "allow"
