@@ -1,32 +1,5 @@
 namespace bguard
 
-// wrapped() already handles shell launchers and parses -c programs separately.
-// Preserve its argv for legacy rules, the hard fence and key exemptions.
-fn command_index(a: Vec<str>) -> u64 {
-    let i: u64 = 0
-    while i < a.len() {
-        let name = base_name(a[i])
-        let script = shell_name(name) || name == "." || name == "source"
-        let manager = one(name,["npm","pnpm","yarn"])
-        if !script && !manager && !one(name,["npx","bunx"]) { break }
-        let j = i + 1
-        if manager {
-            if j >= a.len() || a[j] != (if name == "npm" { "exec" } else { "dlx" }) { break }
-            j += 1
-        }
-        if shell_name(name) && shell_script(a,j) < a.len() { break }
-        while j < a.len() && a[j].starts_with("-") {
-            let flag = a[j]
-            j += 1
-            if flag == "--" { break }
-            if one(flag,["-o","-O","--rcfile","--init-file","-p","--package","-w","--workspace","--registry","--cache","--shell"]) { j += 1 }
-        }
-        if j >= a.len() { break }
-        i = j
-    }
-    i
-}
-
 fn arg_value(entries: Vec<str>, w: str) -> bool {
     if entries.contains(w) { return true }
     if w.starts_with("-") {
@@ -45,7 +18,7 @@ fn exec_glob(patterns: Vec<str>, path: str) -> bool {
     false
 }
 
-fn script_selector(r: Rule, e: ToolEvent, c: Command, program: str) -> bool needs { std.sys.Fs } {
+fn script_selector(r: Rule, base: str, c: Command, program: str) -> bool needs { std.sys.Fs } {
     if r.match_cmd_globs.is_empty() && r.unless_exec_globs.is_empty() { return true }
     // A bare PATH command has no known filesystem location. Never turn a
     // same-named file in the checkout into an executable exception.
@@ -53,7 +26,6 @@ fn script_selector(r: Rule, e: ToolEvent, c: Command, program: str) -> bool need
         return !exec_glob(r.unless_exec_globs,program) &&
             (r.match_cmd_globs.is_empty() || exec_glob(r.match_cmd_globs,program))
     }
-    let base = std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone()
     let full = std.path.join(std.path.join(base,c.directory),program)
     let real = std.sys.Fs.resolve(full) ?? ""
     let relative = if real == "" { "" } else { std.path.relative(base,real) }
@@ -75,64 +47,12 @@ fn home_path(path: str) -> str needs { std.sys.Env } {
     path.clone()
 }
 
-fn write_path(patterns: Vec<str>, base: str, dir: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if path == "" { return false }
-    let raw = std.path.join(std.path.join(base,dir),home_path(path))
-    let full = std.path.normalize(raw)
-    let real = std.sys.Fs.resolve(raw) ?? full.clone()
-    for pattern in patterns {
-        let wanted = std.path.join(base,home_path(pattern))
-        if secret_glob(wanted,full) || secret_glob(wanted,real) { return true }
-    }
-    false
+
+fn command_named(r: Rule, name: str) -> bool {
+    r.match_cmds.contains(name) || (r.action != "allow" && r.match_cmds.contains(lower_ascii(name)))
 }
 
-fn write_selector(r: Rule, e: ToolEvent, c: Command, at: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let a = c.argv
-    let name = if at < a.len() { base_name(a[at]) } else { "" }
-    let mutates = one(name,["rm","cp","mv","ln","rsync","tee","truncate","sed","chmod","chown","install"])
-    // Ordinary read commands need no filesystem lookups for write rules.
-    if !mutates && c.writes.is_empty() && e.file_path == "" { return false }
-    let patterns = r.match_write_targets
-    let base = std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone()
-    if one(e.tool_name,["Write","Edit","MultiEdit","NotebookEdit","write","edit","write_file","edit_file",
-        "replace_file_content","write_to_file","WriteFile","EditFile","Create","ApplyPatch"]) &&
-        write_path(patterns,base,"",e.file_path) { return true }
-    for target in c.writes { if write_path(patterns,base,c.directory,target) { return true } }
-    if !mutates { return false }
-    let inplace = name != "sed"
-    let flags = true
-    let destination = ""
-    let operands = Vec.new<str>()
-    let i = at + 1
-    while i < a.len() {
-        let w = a[i]
-        i += 1
-        if flags && w == "--" { flags = false; continue }
-        if flags && w.starts_with("-") {
-            if name == "sed" && (w.starts_with("-i") || w == "--in-place" || w.starts_with("--in-place=") ||
-                (!w.starts_with("--") && w.ends_with("i"))) { inplace = true }
-            if one(name,["cp","mv","ln","install"]) {
-                if one(w,["-t","--target-directory"]) && i < a.len() { destination = a[i].clone(); i += 1 }
-                else if w.starts_with("--target-directory=") { destination = operand(w) }
-                else if w.starts_with("-t") && w.len() > 2 { destination = w[2..].clone() }
-            }
-            continue
-        }
-        operands.push(w.clone())
-    }
-    if !inplace || operands.is_empty() { return false }
-    if destination != "" && write_path(patterns,base,c.directory,destination) { return true }
-    // mv also removes its sources. For copy-like commands only the destination
-    // changes, except for directory creation with install -d.
-    if one(name,["cp","ln","rsync","install"]) && !(name == "install" && a.contains("-d")) {
-        return destination == "" && write_path(patterns,base,c.directory,operands[operands.len()-1])
-    }
-    for target in operands { if write_path(patterns,base,c.directory,target) { return true } }
-    false
-}
-
-fn rich_matches(r: Rule, e: ToolEvent, c: Command) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !r.match_raw_contains.is_empty() {
         let hit = for part in r.match_raw_contains { if e.command.contains(part) { break true } } else { false }
         if !hit { return false }
@@ -141,15 +61,15 @@ fn rich_matches(r: Rule, e: ToolEvent, c: Command) -> bool needs { std.sys.Fs, s
     if r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() &&
         r.match_args_globs.is_empty() && r.unless_args_any.is_empty() && r.unless_exec_globs.is_empty() &&
         r.match_write_targets.is_empty() { return true }
+    if !r.match_write_targets.is_empty() && !writes_to(r.match_write_targets,base,targets) { return false }
     let at = command_index(c.argv)
-    if !r.match_write_targets.is_empty() && !write_selector(r,e,c,at) { return false }
     if at >= c.argv.len() {
         return r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() && r.match_args_globs.is_empty()
     }
     let program = c.argv[at]
-    let launcher = at > 0 && !r.match_cmds.is_empty() && r.match_cmds.contains(base_name(c.argv[0]))
-    if !launcher && !r.match_cmds.is_empty() && !r.match_cmds.contains(base_name(program)) { return false }
-    if !script_selector(r,e,c,program) { return false }
+    let launcher = at > 0 && !r.match_cmds.is_empty() && command_named(r,base_name(c.argv[0]))
+    if !launcher && !r.match_cmds.is_empty() && !command_named(r,program_name(c.argv,at)) { return false }
+    if !script_selector(r,base,c,program) { return false }
     let exact = r.match_args_any.is_empty()
     let pattern = r.match_args_globs.is_empty()
     if exact && pattern && r.unless_args_any.is_empty() { return true }

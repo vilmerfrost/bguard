@@ -200,20 +200,6 @@ fn base_name(w: str) -> str { std.path.file_name(w) ?? w.clone() }
 
 fn shell_name(name: str) -> bool { one(name, ["sh","bash","zsh","dash","ksh"]) }
 
-fn shell_script(a: Vec<str>, start: u64) -> u64 {
-    let j = start
-    while j < a.len() {
-        let w = a[j]
-        if w == "--" || (!w.starts_with("-") && !w.starts_with("+")) { break }
-        j += 1
-        if w.starts_with("--") {
-            if one(w,["--rcfile","--init-file"]) { j += 1 }
-        } else if w.contains("c") { return j }
-        else if w.ends_with("o") || w.ends_with("O") { j += 1 }
-    }
-    a.len()
-}
-
 fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars) -> str fails { Invalid } {
     let a = c.argv.clone()
     let p: u64 = 0
@@ -235,7 +221,7 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
             nested(script,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
             return c.directory.clone()
         }
-        if !one(name, ["sudo","env","timeout","nohup","nice","command","exec","xargs","builtin","time"]) { break }
+        if !wrapper_name(name) || lookup_only(name,a,p + 1) { break }
         let start = p
         c.wrappers.push(name.clone())
         p += 1
@@ -243,14 +229,18 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
             let flag = a[p]
             if assignment(flag) && one(name, ["env","sudo"]) { c.assignments.push(flag.clone()); p += 1; continue }
             if !flag.starts_with("-") { break }
+            let script = if name == "env" { split_string(a,p) } else { "" }
+            if script != "" {
+                c.wrapper_args = a.slice(0,start)
+                c.argv = a.slice(start,a.len())
+                out.push(c.clone())
+                let pos: u64 = 0
+                nested(script,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
+                return c.directory.clone()
+            }
             p += 1
             if flag == "--" { break }
-            let takes = (name == "timeout" && one(flag, ["-s","-k","--signal","--kill-after"])) ||
-                (name == "nice" && one(flag, ["-n","--adjustment"])) ||
-                (name == "sudo" && one(flag, ["-u","-g","--user","--group","-p","-T","-h","-D","--chdir"])) ||
-                (name == "env" && one(flag, ["-u","--unset","-C","--chdir"])) ||
-                (name == "xargs" && one(flag, ["-n","-P","-s","-L","-d","-I","-E","-a","--max-args","--max-procs"]))
-            if p < a.len() && (takes || (name == "exec" && flag == "-a")) { p += 1 }
+            if p < a.len() && takes_value(name,flag) { p += 1 }
         }
         if name == "timeout" && p < a.len() { p += 1 }
         if name == "xargs" { c.dynamic = true }
@@ -269,6 +259,12 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
         }
     }
     out.push(c.clone())
+    let program = package_program(c.argv)
+    if program != "" {
+        let pos: u64 = 0
+        nested(program,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
+        return c.directory.clone()
+    }
     if !c.argv.is_empty() && c.argv[0] == "cd" && c.wrappers.is_empty() {
         let at: u64 = if c.argv.len() > 1 && c.argv[1] == "--" { 2 } else { 1 }
         if at == c.argv.len() { return vars.home.clone() }

@@ -8,7 +8,7 @@ Start with `bguard explain --cmd 'git status' --json`. Use `bguard --version` to
 
 Replay borrows records from the validated log. Nested objects can be checked without an extra copy. The hard denylist, policy precedence and host approval rules still apply.
 
-`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown flag or the flag without a value, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. You can repeat `--policy-dir`, `--ignore-off-if-env` and `--escalate-arg`.
+`bguard --help dispatch` and `bguard dispatch --help` both show usage. `explain` reports whether a policy was loaded (`policy_loaded` in JSON) or skipped by repository scope (`scope_off`). A rule without a reason gets a default explanation. Denials point to the blocked operation or argument position and suggest a next step without copying protected values into the reason. Usage denials name the unknown, repeated, missing or invalid flag, and never repeat a value. Invalid dispatch arguments emit a native denial and exit 2. Valid dispatch calls retain the native decision and escalation contracts. You can repeat `--policy-dir`, `--ignore-off-if-env` and `--escalate-arg`.
 
 **Zero-Friction Hard-Denylist**. All adapters allow valid calls by default on every host and repository. Group A and explicit policy denials or deferrals still block calls. No command registration is required. Upgrading from v2 opens access to arbitrary tools, scripts, network requests and repository changes. Review host approvals and add any local restrictions before upgrading.
 
@@ -193,7 +193,7 @@ Git checkout, reset, clean, branch deletion and normal pushes pass. `gh api` per
 
 ### Shell and path inspection
 
-The parser inspects quoted and escaped words, ANSI-C escapes, comments, inline environment variables, lists, pipelines, background jobs, groups, conditionals, loops, redirects and descriptor duplication. It checks nested shell programs, `eval`, command and process substitutions, backticks and shell heredocs, including input piped to a shell. Arithmetic shifts inside double parentheses stay separate from redirection operators. It follows literal assignments and loop values and uses the event directory for `PWD`. It expands `~`, `HOME`, `TMPDIR` and `USER` when available. Unknown parameters stay symbolic or use a literal fallback. Commands can use any executable, glob, brace expression or script path.
+The parser inspects quoted and escaped words, ANSI-C escapes, comments, inline environment variables, lists, pipelines, background jobs, groups, conditionals, loops, redirects and descriptor duplication. It checks nested shell programs, `eval`, `env -S` and `npx -c` programs, function and `coproc` bodies, command and process substitutions, backticks and shell heredocs, including input piped to a shell. Arithmetic shifts inside double parentheses stay separate from redirection operators. It follows literal assignments and loop values and uses the event directory for `PWD`. It expands `~`, `HOME`, `TMPDIR` and `USER` when available. Unknown parameters stay symbolic or use a literal fallback. Commands can use any executable, glob, brace expression or script path.
 
 The fence checks both path spelling and resolved targets, including paths through `..`. A non-secret sibling path is allowed. A symlink to a secret stays blocked. Multiply linked files in the working or home directory are treated conservatively except in `node_modules`, `.pnpm`, `/opt/homebrew` and `/nix`. The name fence still applies in those stores.
 
@@ -209,7 +209,7 @@ Each field accepts a nonempty string array. Alternatives within one field are OR
 
 | Field | Example and meaning |
 | --- | --- |
-| `match_cmds` | `["vite","serve"]` matches the effective basename after launchers such as `env`, `sudo`, `npx`, `bunx`, `pnpm dlx`, `yarn dlx` or `npm exec`. |
+| `match_cmds` | `["vite","serve"]` matches the effective basename after launchers such as `env`, `sudo`, `npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `bun x` or `npm exec`. A package version as in `npx vite@5` is ignored. Deny and defer rules also match an uppercase spelling, because some filesystems run it. |
 | `match_cmd_globs` | `["*deploy*.sh","infra/*.sh"]` checks the executable or script, including shell, source, dot and xargs forms. |
 | `match_args_any` | `["login","--site"]` matches a whole argument or a flag with an attached value such as `--site=demo`. |
 | `match_args_globs` | `["*example.com*"]` matches a parsed argument. |
@@ -218,7 +218,9 @@ Each field accepts a nonempty string array. Alternatives within one field are OR
 | `unless_exec_globs` | `["infra/test/*.test.sh"]` skips matching resolved scripts or executables. |
 | `match_write_targets` | `["~/.config/app/**","$HOME/.local/share/tool/**"]` checks mutation paths, including output redirects. |
 
-Text patterns support `*` and `?`. Path patterns use `*` within a component and `**` across directories. Bare command names match by basename. They never inherit a path exception from a same-named file in the checkout. Use `--tool Write --file PATH` to simulate a write with explain. Write, Edit, MultiEdit, NotebookEdit and their supported provider aliases count as mutations. Shell output redirects include `>`, `>>`, `>|`, `&>` and `&>>`. The selector recognizes `rm`, `cp`, `mv`, `ln`, `rsync`, `tee`, `truncate`, `sed -i`, `chmod`, `chown` and `install`. A read with `cat`, `head` or `ls` alone does not count. This static inspection cannot predict arbitrary program side effects.
+Text patterns support `*` and `?`. Path patterns use `*` within a component and `**` across directories. Bare command names match by basename. They never inherit a path exception from a same-named file in the checkout. Use `--tool Write --file PATH` to simulate a write with explain. Write, Edit, MultiEdit, NotebookEdit and their supported provider aliases count as mutations. Shell output redirects include `>`, `>>`, `>|`, `&>` and `&>>`. The selector recognizes `rm`, `cp`, `mv`, `ln`, `rsync`, `tee`, `touch`, `mkdir`, `rmdir`, `unlink`, `truncate`, `sed -i`, `chmod`, `chown` and `install`. Copying into a directory also checks each source's name there. Moving a parent directory, or `rm -r`, `chmod -R` and `chown -R` on it, counts as a write to the protected path below it. A read with `cat`, `head` or `ls` alone does not count.
+
+This static inspection cannot predict arbitrary program side effects. It does not follow `find -exec`, `find -delete`, `perl -pi`, `patch` or a bare `yarn vite` and `pnpm vite`. For the last two, add a rule with `match_cmds = ["yarn","pnpm"]` and `match_args_any = ["vite"]`. `command -v vite` only looks a program up and stays allowed.
 
 ### Pass a key path to a trusted command
 
@@ -260,7 +262,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 77 unit tests and 52 torture checks cover seven dispatch adapters, 188 hostile cases, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 28 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
+Run the commands in [AGENTS.md](AGENTS.md). The 81 unit tests and 55 torture checks cover seven dispatch adapters, 188 hostile cases, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 28 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
 
 ### Cold dispatch benchmark
 
@@ -271,7 +273,16 @@ Build the release binary first. From the repository root run
 ./dispatch-bench
 ```
 
-The Blood harness runs two batches of 50 fresh processes. Both run `./bguard dispatch --provider claude --repo-state-dir DIR --escalate-cmd /bin/cat` against a temporary registered repository with an active profile and empty local policy directory. The first measures scope alone. The second adds `--policy example.toml`, including validation of its 28 cases. Each run pipes a Claude Bash event for `git status` and requires exit 0, exactly `{}` followed by LF and empty stderr. The median in nanoseconds includes spawn through exit. Timing depends on host load and filesystem state.
+The Blood harness runs three batches of 50 fresh processes. All run `./bguard dispatch --provider claude --repo-state-dir DIR --escalate-cmd /bin/cat` against a temporary registered repository with an active profile and empty local policy directory. The first measures scope alone. The second adds `--policy example.toml`, including validation of its 28 cases. Both pipe a Claude Bash event for `git status`. The third applies 60 `match_write_targets` rules to a line of five commands. Each run requires exit 0, exactly `{}` followed by LF and empty stderr. The median in nanoseconds includes spawn through exit. Timing depends on host load and filesystem state.
+
+bguard resolves the paths a command writes once, then compares every rule with the result. An active profile skips the registered path check. The table compares commit `ead0467` with this approach. Each cell is the median in milliseconds of 250 interleaved runs for `git status` and 100 for the five-command line, with an active repository profile.
+
+| Host | `git status`, example policy | Five commands, 60 write rules |
+| --- | ---: | ---: |
+| macOS arm64 | 1.570 → 1.541 | 3.267 → 1.959 |
+| Linux x86_64 | 1.546 → 1.524 | 3.118 → 2.113 |
+
+The `git status` difference is within noise. Launching the process dominates it.
 
 ## Historical replay measurements
 

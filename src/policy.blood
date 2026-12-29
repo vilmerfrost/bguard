@@ -24,7 +24,8 @@ pub struct Escalation {
 }
 
 pub struct Policy {
-    loaded: bool = false,
+    // off marks a repository whose scope skips policy, as opposed to no policy.
+    loaded: bool = false, off: bool = false,
     escalations: Vec<Escalation> = [],
     rules: Vec<Rule> = [],
     cases: Vec<ToolEvent> = [],
@@ -58,6 +59,10 @@ fn safe_path(root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let real = std.sys.Fs.resolve(full) ?? std.path.normalize(full)
     if real != full && !(bsafe.fence.check_path(policy,real) is .Allow) { return false }
     let st = std.sys.Fs.stat(real) ?? { return true }
+    link_allowed(root,real,st)
+}
+
+fn link_allowed(root: str, real: str, st: std.sys.Stat) -> bool needs { std.sys.Env } {
     if !(st.kind is .File) || st.nlink <= 1 { return true }
     let home = std.sys.Env.var("HOME") ?? ""
     if !inside(root,real) && !(home.starts_with("/") && inside(home,real)) { return true }
@@ -81,8 +86,21 @@ fn operand(w: str) -> str {
     val
 }
 
+// Most words name nothing on disk. root is already physical, so one lookup of
+// a plain leaf replaces a readlink of every parent. Links take the full path.
+fn safe_word(root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if w == "" || w == "." || w == ".." || w.contains("/") { return safe_path(root,w) }
+    if !(bsafe.fence.check_path(fence(),w) is .Allow) { return false }
+    let full = std.path.join(root,w)
+    let st = try { std.sys.Fs.stat(full)? } catch {
+        std.sys.IoError { kind, .. } => return kind is .NotFound || safe_path(root,w)
+    }
+    if st.kind is .Symlink { return safe_path(root,w) }
+    link_allowed(root,full,st)
+}
+
 fn safe_argument(root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if !safe_path(root,w) { return false }
+    if !safe_word(root,w) { return false }
     let part = operand(w)
     if w.contains(":") {
         for piece in w.split(":") { if !safe_path(root,operand(piece)) { return false } }
@@ -117,7 +135,8 @@ fn destructive_program(name: str) -> bool {
 fn governed(name: str) -> bool {
     destructive_program(name) || shell_name(name) ||
         one(name,["eval","git","gh","npm","pnpm","yarn","bun","cargo","make","rg","sort","cd",
-            "sudo","env","timeout","nohup","nice","command","exec","xargs","builtin"])
+            "sudo","env","timeout","nohup","nice","command","exec","xargs","builtin",
+            "doas","setsid","stdbuf","ionice","caffeinate"])
 }
 
 fn risky_push(a: Vec<str>, verb: u64) -> str {
@@ -234,7 +253,7 @@ fn hard(c: Command, cwd: str, p: Policy, e: ToolEvent) -> Verdict needs { std.sy
     }
     for i in 0..a.len() {
         let w = a[i]
-        if !safe_argument(root,w) && (i == 0 || !exempt_argument(p,e,c,root,w)) {
+        if !safe_argument(root,w) && (i == 0 || !exempt_argument(p,e,cwd,c,root,w)) {
             return protected_operand("Argument ${i + 1}",w)
         }
     }
@@ -281,7 +300,9 @@ fn triggered(r: Rule, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } fails 
     r.require_file == "" && r.deny_if_file_exists == "" && r.require_env == "" && r.deny_if_env_equals.is_empty()
 }
 
-fn matches(r: Rule, e: ToolEvent, c: Command, resolved: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+// base is the physical event directory and targets the paths c writes. Both
+// are resolved once for all rules.
+fn matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, resolved: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !r.tools.is_empty() && !r.tools.contains(e.tool_name) { return false }
     if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) {
         if r.action == "allow" || !c.wrappers.contains(r.cmd) { return false }
@@ -292,7 +313,7 @@ fn matches(r: Rule, e: ToolEvent, c: Command, resolved: str) -> bool needs { std
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
         if !found && (r.action == "allow" || !c.wrapper_args.contains(r.arg)) { return false }
     }
-    if !rich_matches(r,e,c) { return false }
+    if !rich_matches(r,e,base,c,targets) { return false }
     if r.globs.is_empty() { return true }
     for pattern in r.globs {
         if glob_matches(pattern,e.file_path) || glob_matches(pattern,e.pattern) || glob_matches(pattern,resolved) { return true }
@@ -327,11 +348,15 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>) -> Verdict needs { std.sy
             }
         }
     }
+    let written = Vec.new<Vec<Target>>()
+    let watched = for r in p.rules { if !r.match_write_targets.is_empty() { break true } } else { false }
+    for c in cmds { written.push(if watched { write_targets(e,root,c) } else { [] }) }
+    if cmds.is_empty() { written.push(if watched { write_targets(e,root,Command {}) } else { [] }) }
     let best = Verdict {}
     let selected = false
     for r in p.rules {
-        let hit = cmds.is_empty() && matches(r,e,Command {},resolved)
-        for c in cmds { if matches(r,e,c,resolved) { hit = true; break } }
+        let hit = cmds.is_empty() && matches(r,e,root,Command {},written[0],resolved)
+        for i in 0..cmds.len() { if matches(r,e,root,cmds[i],written[i],resolved) { hit = true; break } }
         if hit {
             let active = triggered(r,root) ?? { return deny("predicate","cannot inspect rule condition") }
             if !active { continue }

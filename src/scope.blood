@@ -107,9 +107,11 @@ fn registered_off(state: str, root: str) -> bool needs { std.sys.Fs } {
     let dir = std.path.join(state,base_name(root))
     let st = std.sys.Fs.stat(dir) ?? { return false }
     if !(st.kind is .Dir) { return false }
+    // Most registered repositories are active. Their profile alone settles it.
+    if !profile_off(metadata_text(std.path.join(dir,"profile.md")) ?? "") { return false }
     let saved = pointer_line(std.path.join(dir,"repo-path")) ?? { return false }
-    if !saved.starts_with("/") || (physical_directory(saved) ?? "") != root { return false }
-    profile_off(metadata_text(std.path.join(dir,"profile.md")) ?? "")
+    // root is already physical, so an identical spelling needs no second walk.
+    saved == root || (saved.starts_with("/") && (physical_directory(saved) ?? "") == root)
 }
 
 fn bypass(o: Options, root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -132,7 +134,7 @@ fn bypass(o: Options, root: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 fn scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     if o.state == "" { return load_policies(o.policy,o.policy_dirs)? }
     let root = main_repo(cwd) ?? { return load_policies(o.policy,o.policy_dirs)? }
-    if bypass(o,root) { return Policy {} }
+    if bypass(o,root) { return Policy { off: true } }
     let dirs = o.policy_dirs.clone()
     let dir = std.path.join(std.path.join(o.state,base_name(root)),"bguard.d")
     let exists = std.sys.Fs.exists(dir) ?? { fail Invalid {} }

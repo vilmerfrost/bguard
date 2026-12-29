@@ -225,8 +225,7 @@ fn load_policies(path: str, dirs: Vec<str>) -> Policy needs { std.sys.Fs } fails
 fn append_directory(mut p: Policy, mut ids: Set<str>, dir: str) needs { std.sys.Fs } fails { Invalid } {
     let st = std.sys.Fs.stat(dir) ?? { fail Invalid {} }
     if !(st.kind is .Dir) { fail Invalid {} }
-    let root = std.sys.Fs.resolve(dir) ?? { fail Invalid {} }
-    let listing = std.sys.Fs.list_lossless(root) ?? { fail Invalid {} }
+    let listing = std.sys.Fs.list_lossless(dir) ?? { fail Invalid {} }
     if !listing.invalid.is_empty() { fail Invalid {} }
     let files = Vec.new<str>()
     for entry in listing.entries {
@@ -236,7 +235,10 @@ fn append_directory(mut p: Policy, mut ids: Set<str>, dir: str) needs { std.sys.
             files.push(entry.name.clone())
         }
     }
+    // An empty directory needs no physical path for the pinned reader.
+    if files.is_empty() { return }
     files.sort()
+    let root = std.sys.Fs.resolve(dir) ?? { fail Invalid {} }
     for name in files {
         let file = bsafe.pinned.read_file_safe(fence(),root,name,1048576) ?? { fail Invalid {} }
         let s = std.text.from_utf8(file.bytes) ?? { fail Invalid {} }

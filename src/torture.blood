@@ -176,6 +176,9 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     for provider in dispatch_names() {
         adapters.push(provider_dispatch(dir.path(),provider) ?? false)
     }
+    let launchers = launcher_cases() ?? false
+    let writes = write_cases(std.path.join(std.sys.Fs.resolve(dir.path()) ?? "","writes")) ?? false
+    let closed = closed_scope(std.path.join(dir.path(),"closed")) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names: Vec<str> = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
@@ -196,6 +199,12 @@ fn torture() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Std
     results.push(scope)
     for provider in dispatch_names() { names.push("dispatch $provider") }
     for result in adapters { results.push(result) }
+    names.push("launcher options")
+    results.push(launchers)
+    names.push("write destinations")
+    results.push(writes)
+    names.push("unproven repo scope")
+    results.push(closed)
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

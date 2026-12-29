@@ -11,20 +11,31 @@ pub fn main() fails { std.sys.IoError } {
         std.sys.Fs.make_dir_all("$state/demo/bguard.d")?
         std.sys.write_text("$state/demo/repo-path",repo)?
         std.sys.write_text("$state/demo/profile.md","---\nstatus: on\n---\n")?
-        measure(repo,state,"scope")?
-        measure(repo,state,"example")?
+        let f = Fixture { repo, state }
+        measure(f,"scope","")?
+        measure(f,"example","example.toml")?
+        // Many write selectors against several mutating commands.
+        let rules = ""
+        for i in 0..60 { rules.push("[[rules]]\nid='w$i'\naction='deny'\nmatch_write_targets=['~/.config/app$i/**','locked$i/**']\n") }
+        let writes = tmp.join("writes.toml")?
+        std.sys.write_text(writes,rules)?
+        measure(f,"writes",writes)?
     }
 }
 
-fn measure(repo: str, state: str, policy: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+struct Fixture { repo: str, state: str }
+
+fn measure(f: Fixture, policy: str, file: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let cmd = std.sys.command("./bguard")
-    cmd.args = ["dispatch","--provider","claude","--repo-state-dir",state.clone(),"--escalate-cmd","/bin/cat"]
-    if policy == "example" {
+    cmd.args = ["dispatch","--provider","claude","--repo-state-dir",f.state.clone(),"--escalate-cmd","/bin/cat"]
+    if file != "" {
         cmd.args.push("--policy")
-        cmd.args.push("example.toml")
+        cmd.args.push(file.clone())
     }
+    let line: str = if policy == "writes" { "mkdir -p dist && cp -r src/a src/b dist/ && rm -rf dist/tmp old && touch dist/stamp && git add README.md src docs" }
+        else { "git status" }
     cmd.timeout_ns = 10000000000
-    let event = "{\"cwd\":${std.json.encode(repo)},\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git status\"}}"
+    let event = "{\"cwd\":${std.json.encode(f.repo)},\"tool_name\":\"Bash\",\"tool_input\":{\"command\":${std.json.encode(line)}}}"
     let samples = Vec.new<u64>()
     for _ in 0..50 {
         let start = std.perf.now_ns()

@@ -1,0 +1,195 @@
+namespace bguard
+
+// Option grammar for programs that start other programs. A value mistaken for
+// the command, or the reverse, hides the real program from every later check.
+fn wrapper_name(name: str) -> bool {
+    one(name,["sudo","env","timeout","nohup","nice","command","exec","xargs","builtin","time",
+        "doas","setsid","stdbuf","ionice","caffeinate"])
+}
+
+fn has_byte(s: str, b: u8) -> bool {
+    for i in 0..s.len() { if s.byte(i) == b { return true } }
+    false
+}
+
+// Does this wrapper option consume the following word? Short options can be
+// clustered. Anything after an option with a value belongs to that value.
+fn takes_value(name: str, flag: str) -> bool {
+    if flag.starts_with("--") {
+        return match name {
+            "timeout" => one(flag,["--signal","--kill-after"]),
+            "nice" => flag == "--adjustment",
+            "sudo" => one(flag,["--user","--group","--host","--prompt","--chdir","--chroot","--close-from",
+                "--command-timeout","--other-user","--role","--type"]),
+            "env" => one(flag,["--unset","--chdir"]),
+            "xargs" => one(flag,["--arg-file","--delimiter","--max-args","--max-procs","--max-chars","--process-slot-var"]),
+            "time" => one(flag,["--output","--format"]),
+            "stdbuf" => one(flag,["--input","--output","--error"]),
+            "ionice" => one(flag,["--class","--classdata"]),
+            _ => false,
+        }
+    }
+    let values: str = match name {
+        "timeout" => "ks",
+        "nice" => "n",
+        "sudo" => "CDghpRrTtUu",
+        "doas" => "Cu",
+        "env" => "uCP",
+        "xargs" => "adEILnPsJRS",
+        "exec" => "a",
+        "time" => "of",
+        "stdbuf" => "ioe",
+        "ionice" => "cn",
+        "caffeinate" => "tw",
+        _ => "",
+    }
+    for i in 1..flag.len() {
+        if has_byte(values,flag.byte(i)) { return i + 1 == flag.len() }
+        // These xargs options only accept an attached value.
+        if name == "xargs" && has_byte("eil",flag.byte(i)) { return false }
+    }
+    false
+}
+
+// "command -v NAME" looks a program up. It never runs it.
+fn lookup_only(name: str, a: Vec<str>, next: u64) -> bool {
+    name == "command" && next < a.len() && a[next].starts_with("-") && !a[next].starts_with("--") &&
+        (a[next].contains("v") || a[next].contains("V"))
+}
+
+// env -S holds a whole command line. Return its text and the remaining words
+// as one program. Quote the remaining words so they stay literal.
+fn split_string(a: Vec<str>, at: u64) -> str {
+    let flag = a[at]
+    let text = ""
+    let next = at + 1
+    let attached = false
+    if flag.starts_with("--split-string=") { text = flag[15..].clone(); attached = true }
+    else if flag.starts_with("--") { if flag != "--split-string" { return "" } }
+    else {
+        let found = for i in 1..flag.len() {
+            if has_byte("uCP",flag.byte(i)) { return "" }
+            if flag.byte(i) == 'S' { break i }
+        } else { return "" }
+        if found + 1 < flag.len() { text = flag[found + 1..].clone(); attached = true }
+    }
+    if !attached {
+        if next >= a.len() { return "" }
+        text = a[next].clone()
+        next += 1
+    }
+    for i in next..a.len() {
+        let literal = a[i].replace("'","'\\''")
+        text.push(" '$literal'")
+    }
+    text
+}
+
+// The first operand follows every option. "-c" only marks it as a program, so
+// "bash -c -e CMD" and "bash -ceuo pipefail CMD" both run CMD.
+fn shell_operand(a: Vec<str>, start: u64, mut program: bool) -> u64 {
+    let j = start
+    while j < a.len() {
+        let w = a[j]
+        if w == "--" || w == "-" { return j + 1 }
+        if !w.starts_with("-") && !w.starts_with("+") { break }
+        j += 1
+        if w.starts_with("--") {
+            if one(w,["--rcfile","--init-file"]) { j += 1 }
+            continue
+        }
+        if w.contains("c") { program = true }
+        if (w.contains("o") || w.contains("O")) && j < a.len() &&
+            !a[j].starts_with("-") && !a[j].starts_with("+") { j += 1 }
+    }
+    j
+}
+
+fn shell_script(a: Vec<str>, start: u64) -> u64 {
+    let program = false
+    let j = shell_operand(a,start,mut program)
+    if program && j < a.len() { j } else { a.len() }
+}
+
+fn package_value(manager: str, flag: str) -> bool {
+    one(flag,["-p","--package","--workspace","--registry","--cache","--shell","--prefix","--userconfig",
+        "--loglevel","-C","--dir","--filter","-F","--cwd"]) || (flag == "-w" && manager != "pnpm")
+}
+
+fn package_flags(manager: str, a: Vec<str>, start: u64) -> u64 {
+    let j = start
+    while j < a.len() && a[j].starts_with("-") {
+        let flag = a[j]
+        j += 1
+        if flag == "--" { break }
+        if package_value(manager,flag) { j += 1 }
+    }
+    j
+}
+
+// Index of the word a package manager will run, or start when it runs none.
+fn package_target(name: str, a: Vec<str>, start: u64) -> u64 {
+    if one(name,["npx","bunx","pnpx"]) { return package_flags(name,a,start + 1) }
+    if name == "corepack" { return start + 1 }
+    let verbs: str = match name {
+        "npm" => "exec x",
+        "pnpm" => "exec dlx x",
+        "yarn" => "dlx exec run",
+        "bun" => "x run",
+        _ => return start,
+    }
+    let verb = package_flags(name,a,start + 1)
+    if verb >= a.len() || !verbs.split(" ").contains(a[verb]) { return start }
+    package_flags(name,a,verb + 1)
+}
+
+// npm and its relatives pass "-c PROGRAM" to a shell.
+fn package_program(a: Vec<str>) -> str {
+    if a.is_empty() { return "" }
+    let i: u64 = if a.len() > 1 && base_name(a[0]) == "corepack" { 1 } else { 0 }
+    let name = base_name(a[i])
+    if !one(name,["npx","npm","pnpm","pnpx"]) { return "" }
+    i += 1
+    while i < a.len() {
+        let w = a[i]
+        i += 1
+        if w.starts_with("--call=") { return w[7..].clone() }
+        if one(w,["-c","--call","--shell-mode"]) { return if i < a.len() { a[i].clone() } else { "" } }
+        if w == "--" { break }
+        if w.starts_with("-") { if package_value(name,w) { i += 1 } }
+        else if !one(w,["exec","x","dlx"]) { break }
+    }
+    ""
+}
+
+// wrapped() already handles shell launchers and parses -c programs separately.
+// Preserve its argv for legacy rules, the hard fence and key exemptions.
+fn command_index(a: Vec<str>) -> u64 {
+    let i: u64 = 0
+    while i < a.len() {
+        let name = base_name(a[i])
+        let j = i
+        if shell_name(name) {
+            let program = false
+            j = shell_operand(a,i + 1,mut program)
+            if program { break }
+        } else if name == "." || name == "source" {
+            j = i + 1
+            if j < a.len() && a[j] == "--" { j += 1 }
+        } else { j = package_target(name,a,i) }
+        if j == i || j >= a.len() { break }
+        i = j
+    }
+    i
+}
+
+// A launched package can carry a version, as in "npx vite@5". Leave ordinary
+// paths alone, including directories that contain an at sign.
+fn program_name(a: Vec<str>, at: u64) -> str {
+    let w = a[at]
+    if at > 0 && w.len() > 1 {
+        let cut = w.find_from("@",1) ?? w.len()
+        if cut < w.len() && (w.starts_with("@") || !w[..cut].contains("/")) { return base_name(w[..cut].clone()) }
+    }
+    base_name(w)
+}

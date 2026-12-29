@@ -85,7 +85,7 @@ fn secret_path(patterns: Vec<str>, root: str, value: str) -> bool needs { std.sy
     true
 }
 
-fn exempt_argument(p: Policy, e: ToolEvent, c: Command, root: str, word: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn exempt_argument(p: Policy, e: ToolEvent, base: str, c: Command, root: str, word: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if word.len() > 4096 || word.contains(":") || word.contains("\\") ||
         std.text.find_byte_in(word,0,word.len(),0) < word.len() { return false }
     let value = word.clone()
@@ -96,7 +96,9 @@ fn exempt_argument(p: Policy, e: ToolEvent, c: Command, root: str, word: str) ->
         value = word[eq + 1..].clone()
     }
     for r in p.rules {
-        if r.action != "allow" || r.allow_secret_globs.is_empty() || !matches(r,e,c,"") ||
+        if r.action != "allow" || r.allow_secret_globs.is_empty() { continue }
+        let targets: Vec<Target> = if r.match_write_targets.is_empty() { [] } else { write_targets(e,base,c) }
+        if !matches(r,e,base,c,targets,"") ||
             !(triggered(r,root) ?? false) { continue }
         let program = c.argv[0]
         if program.contains("/") {

@@ -292,9 +292,10 @@ fn run(o: Options) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std
         let v = route(e,p)
         let line = if o.json {
             let encoded = std.json.encode(v)
-            "{\"policy_loaded\":${p.loaded},${encoded[1..]}"
+            "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},${encoded[1..]}"
         } else {
-            let policy_info = if p.loaded { "loaded (${p.rules.len()} rules, ${p.escalations.len()} escalations)" }
+            let policy_info = if p.off { "skipped (repository scope is off, built-in blocks only)" }
+                else if p.loaded { "loaded (${p.rules.len()} rules, ${p.escalations.len()} escalations)" }
                 else { "none (built-in defaults only, pass --policy-dir DIR)" }
             "${v.action} [${v.rule}] ${v.reason}\npolicy: $policy_info\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.json.encode(v.commands)}"
         }
@@ -371,21 +372,40 @@ fn flag_name(word: str) -> str {
     " $name"
 }
 
-// Say what options() refused.
+// Say what options() refused. Name flags, never their values.
 fn usage_reason(a: Vec<str>) -> str {
     if a.is_empty() { return "missing command" }
-    if !one(a[0], ["check","hook","dispatch","explain","replay","test-policy","torture-check"]) { return "unknown command${flag_name(a[0])}" }
-    let flags = known_flags(a[0])
+    let mode = a[0]
+    if !one(mode, ["check","hook","dispatch","explain","replay","test-policy","torture-check"]) { return "unknown command${flag_name(mode)}" }
+    let flags = known_flags(mode)
+    let seen = Set.new<str>()
     let i: u64 = 1
+    if mode == "test-policy" && i < a.len() && a[i].trim() != "" && !a[i].starts_with("-") { seen.insert("--policy"); i += 1 }
     while i < a.len() {
         let k = a[i]
         i += 1
-        if !k.starts_with("-") { continue }
-        if !flags.contains(k) { return "unknown flag${flag_name(k)} for bguard ${a[0]}" }
+        if !k.starts_with("-") { return "unexpected argument for bguard $mode" }
+        if !flags.contains(k) { return "unknown flag${flag_name(k)} for bguard $mode" }
+        if !seen.insert(k.clone()) && !one(k,["--policy-dir","--ignore-off-if-env","--escalate-arg"]) { return "repeated flag $k" }
         if one(k, ["--json","--stream","--all"]) { continue }
-        if i >= a.len() || a[i].trim() == "" { return "missing value for $k" }
+        if i >= a.len() || (a[i].trim() == "" && !one(k,["--escalate-cmd","--escalate-arg"])) { return "missing value for $k" }
+        let v = a[i]
+        if v.starts_with("--") && !one(k,["--cmd","--file","--escalate-arg"]) { return "missing value for $k" }
         i += 1
+        let valid = if k == "--provider" { valid_provider(v) && (!one(mode,["hook","dispatch"]) || dispatch_provider(v)) }
+            else if k == "--project-env" { env_name(v) }
+            else if k == "--ignore-off-if-env" { v.contains("=") && env_name(v[..v.find("=") ?? 0]) }
+            else { true }
+        if !valid { return "invalid value for $k" }
     }
+    if mode == "torture-check" { return "missing flag --all" }
+    if one(mode,["hook","dispatch"]) && !seen.contains("--provider") { return "missing flag --provider" }
+    if !seen.contains("--repo-state-dir") {
+        for k in ["--project-env","--ignore-off-if-env"] { if seen.contains(k) { return "$k needs --repo-state-dir" } }
+    }
+    if mode == "replay" && !seen.contains("--log") { return "missing flag --log" }
+    if mode == "explain" && !seen.contains("--cmd") && !seen.contains("--file") { return "missing flag --cmd or --file" }
+    if one(mode,["replay","test-policy"]) { return "missing flag --policy or --policy-dir" }
     "invalid arguments"
 }
 
@@ -395,6 +415,23 @@ test "usage denials name the refused flag without its value" {
     assert usage_reason(["explain","--Pa55"]) == "unknown flag for bguard explain"
     assert usage_reason(["explain","--cmd"]) == "missing value for --cmd"
     assert usage_reason(["explain","--cmd","--bogus"]) == "invalid arguments"
+    for item in [("dispatch --provider generic --policy a --policy b","repeated flag --policy"),
+        ("hook --provider claude --provider codex","repeated flag --provider"),
+        ("explain --cmd ls --json --json","repeated flag --json"),
+        ("test-policy one --policy two","repeated flag --policy"),
+        ("dispatch --provider generic --repo-state-dir --project-env X","missing value for --repo-state-dir"),
+        ("dispatch --provider generic --project-env X","--project-env needs --repo-state-dir"),
+        ("explain --cmd ls --ignore-off-if-env A=1","--ignore-off-if-env needs --repo-state-dir"),
+        ("dispatch --provider generic --repo-state-dir s --ignore-off-if-env hunter2","invalid value for --ignore-off-if-env"),
+        ("dispatch --provider generic --repo-state-dir s --project-env a=hunter2","invalid value for --project-env"),
+        ("dispatch --provider cursor","invalid value for --provider"),("hook","missing flag --provider"),
+        ("replay --policy x","missing flag --log"),("explain","missing flag --cmd or --file"),
+        ("test-policy","missing flag --policy or --policy-dir"),("torture-check","missing flag --all"),
+        ("hook --provider claude hunter2","unexpected argument for bguard hook")] {
+        let args = item.0.split(" ")
+        assert usage_reason(args) == item.1
+        if args[0] != "torture-check" { assert (try options(args)).is_err() }
+    }
     assert usage_reason(["bogus"]) == "unknown command bogus"
     for mode in ["check","hook","dispatch","explain","replay","test-policy"] {
         for flag in known_flags(mode) { assert !usage_reason([mode.clone(), flag.clone(), "x"]).starts_with("unknown") }

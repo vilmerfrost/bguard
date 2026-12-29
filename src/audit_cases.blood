@@ -1,0 +1,131 @@
+namespace bguard
+
+// Decision fixtures only. Each command is parsed and never executed.
+fn picks(p: Policy, rule: str, commands: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for command in commands {
+        if evaluate(ToolEvent { command: command.clone() },p).rule != rule { return false }
+    }
+    true
+}
+
+// A launcher option that hides the program would bypass Group A as well.
+fn launcher_cases() -> bool needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let p = policy_text(r#"[[rules]]
+id = "tool"
+action = "deny"
+match_cmds = ["host","serve"]
+unless_args_any = ["--config"]
+[[rules]]
+id = "scripts"
+action = "deny"
+match_cmd_globs = ["*deploy*.sh","infra/*.sh"]
+unless_exec_globs = ["infra/test/*.test.sh","infra/test/approve.sh"]"#)?
+    let force = "git push --force"
+    let hidden: Vec<str> = ["bash -c -e '$force'","bash -c -- '$force'","bash -ceuo pipefail '$force'","bash -oe pipefail -c '$force'",
+        "sudo -Hu root $force","sudo -C 3 $force","sudo -EHu root $force","doas -u root $force","setsid $force","stdbuf -o0 $force",
+        "env -iS '$force'","env -iu X $force","npx -c '$force'","npx --call='$force'","corepack npx -c '$force'","time { $force; }","time -o log $force",
+        "coproc $force","coproc G { $force; }","function f { $force; }","xargs -0n 1 $force","xargs --delimiter x $force","exec -la x $force"]
+    if !picks(Policy {},"git-push",hidden) { return false }
+    let tools: Vec<str> = ["env FOO=1 npx host deploy","npx --yes host@39.1.0 deploy","npx @scope/host","pnpm --filter web exec host","npm --prefix web exec host",
+        "yarn exec host","bun x host","pnpx host","corepack yarn dlx host","env -S 'host deploy'","env --split-string='host' deploy",
+        "sh -c 'host delete -n x'","sudo host stop","HOST stop"]
+    let scripts: Vec<str> = ["bash ./infra/deploy.sh","xargs -n1 ./infra/deploy.sh","bash -euo pipefail infra/deploy.sh","bash -p infra/deploy.sh",
+        "bash -x -- infra/deploy.sh",". -- infra/start.sh","bash infra/test/../deploy.sh"]
+    let open: Vec<str> = ["npx serve --config custom.mjs","npx serve@5 --config=x","bash infra/test/approve.sh","bash infra/test/a.test.sh",
+        "command -v host","command -V serve","npm install host","npm run host","yarn install","cat infra/deploy.sh","echo 'host deploy'",
+        "function build { npm run build; }; build","time -p make","bash -c 'echo ok' _ value"]
+    picks(p,"tool",tools) && picks(p,"scripts",scripts) && picks(p,"default",open)
+}
+
+fn write_cases(root: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let p = policy_text(r#"[[rules]]
+id = "files"
+action = "deny"
+match_write_targets = ["~/.config/app/**","~/conf/app.json","**/*.lock"]"#)?
+    std.sys.Fs.make_dir_all("$root/conf")?
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME",root)
+        for cmd in ["echo x >","cp a","rm","sed -i '' 's/a/b/'","sed -Ei.bak 's/a/b/'","sed -ne p -i","touch","mkdir -p","rmdir","unlink","RM"] {
+            if !picks(p,"files",["$cmd ~/.config/app/foo"]) { return false }
+        }
+        for cmd in ["cat","ls","sed -n 1p","sed -e i","sed -i -f","touch -r","install -m 755","ln -s","stdbuf -oL cat"] {
+            if !picks(p,"default",["$cmd ~/.config/app/foo out"]) { return false }
+        }
+        // Parents, attached destinations, braces and a source's own name.
+        let hits: Vec<str> = ["rm -rf ~/.config","mv ~/.config old","chown -R me ~/.config","cd ~ && rm -r .config","cp -rt ~/.config/app a",
+            "install -Dm755 -t ~/.config/app a","rm ~/.config/{app,b}/foo","cp x/app.json ~/conf","cp app.json ~/conf/","mv app.json ~/conf","cp -t ~/conf app.json",
+            "npx -c 'rm ~/.config/app/foo'","cp deps.lock out/"]
+        let clean: Vec<str> = ["ls ~/.config/app","rm -f ~/.config","chmod 700 ~/.config","rm -rf ~/.config/other","ls -R ~/.config","ln -s ~/.config/app/foo",
+            "cp ~/conf/app.json out/","cp other.json ~/conf","cp deps.lock backup.txt","cp -r ~/.config/app out/","rm -rf dist"]
+        picks(p,"files",hits) && picks(p,"default",clean)
+    }
+}
+
+// Policy stays active for every state that does not prove "off".
+fn closed_scope(base: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Invalid } {
+    let repo = scope_fixture(base,"demo")?
+    let record = "$base/state/demo"
+    let root = physical_directory(repo)?
+    let state = "$base/state"
+    std.sys.write_text("$base/one.toml","[[rules]]\nid='one'\naction='deny'")?
+    let o = options(["dispatch","--provider","generic","--policy","$base/one.toml","--repo-state-dir",state.clone()])?
+    for body in ["---\r\nstatus: off\r\n---\r\n","---\nstatus:\toff\t# note\n---"] {
+        std.sys.write_text("$record/profile.md",body)?
+        if !registered_off(state,root) || !scoped_policy(o,repo)?.off { return false }
+    }
+    for body in ["---\nstatus: off\n","\u{feff}---\nstatus: off\n---\n","---\nstatus: OFF\n---\n","---\nstatus: off\n\rstatus: on\n---\n",""] {
+        std.sys.write_text("$record/profile.md",body)?
+        if registered_off(state,root) { return false }
+    }
+    std.sys.write_text("$record/profile.md","---\nstatus: off\n---\n")?
+    for body in ["","\n","code/demo\n","$repo\nextra\n"] {
+        std.sys.write_text("$record/repo-path",body)?
+        if registered_off(state,root) { return false }
+    }
+    std.sys.Fs.remove("$record/repo-path")?
+    let p = scoped_policy(o,repo)?
+    if p.off || p.rules.len() != 1 { return false }
+    // A local directory may be absent. Anything else that is unusable blocks.
+    std.sys.Fs.rename("$record/bguard.d","$record/unused")?
+    if scoped_policy(o,repo)?.rules.len() != 1 { return false }
+    std.sys.Fs.symlink("nowhere","$record/bguard.d")?
+    if (try scoped_policy(o,repo)).is_ok() { return false }
+    std.sys.Fs.remove("$record/bguard.d")?
+    std.sys.write_text("$record/bguard.d","")?
+    (try scoped_policy(o,repo)).is_err()
+}
+
+test "launcher options never hide the program that runs" {
+    provide { std.sys.Host } { assert launcher_cases()? }
+}
+
+test "write targets follow parents, destinations and in-place edits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("writes")?
+        defer std.r#test.TempDir.close(move tmp)?
+        assert write_cases(std.sys.Fs.resolve(tmp.path())?)?
+    }
+}
+
+test "unproven repository scope keeps policy active" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("closed")?
+        defer std.r#test.TempDir.close(move tmp)?
+        assert closed_scope(tmp.path())?
+    }
+}
+
+test "one lookup of a plain word keeps the link checks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("words")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.write_text("$root/client.pem","fixture")?
+        std.sys.write_text("$root/plain","fixture")?
+        std.sys.Fs.symlink("client.pem","$root/link")?
+        std.sys.Fs.symlink("plain","$root/fine")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$root/client.pem"),std.path.OsPath.from_str("$root/twin"))?
+        for word in ["plain","fine","missing","."] { assert safe_word(root,word) && safe_path(root,word) }
+        for word in ["client.pem","link","twin",".env"] { assert !safe_word(root,word) && !safe_path(root,word) }
+    }
+}

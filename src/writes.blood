@@ -1,0 +1,133 @@
+namespace bguard
+
+// One path a command changes, in both its written and its physical spelling.
+// below marks an operation that also changes everything under that path.
+struct Target { full: str, real: str, below: bool }
+
+fn add_target(base: str, dir: str, path: str, below: bool, mut out: Vec<Target>) needs { std.sys.Fs, std.sys.Env } {
+    if path == "" { return }
+    let raw = std.path.join(std.path.join(base,dir),home_path(path))
+    let full = std.path.normalize(raw)
+    let real = std.sys.Fs.resolve(raw) ?? full.clone()
+    out.push(Target { full, real, below })
+}
+
+// Directory that a pattern protects, up to its first wildcard. Empty when a
+// relative pattern starts with a wildcard and names no directory.
+fn fixed_prefix(base: str, wanted: str) -> str {
+    let fixed = ""
+    for part in wanted.split("/") {
+        if part.contains("*") || part.contains("?") { break }
+        if part != "" { fixed.push("/$part") }
+    }
+    if fixed == base { "" } else { fixed }
+}
+
+fn writes_to(patterns: Vec<str>, base: str, targets: Vec<Target>) -> bool needs { std.sys.Env } {
+    if targets.is_empty() { return false }
+    for pattern in patterns {
+        let wanted = std.path.join(base,home_path(pattern))
+        let fixed = ""
+        for t in targets {
+            if secret_glob(wanted,t.full) || (t.real != t.full && secret_glob(wanted,t.real)) { return true }
+            if !t.below { continue }
+            if fixed == "" { fixed = fixed_prefix(base,wanted) }
+            if fixed != "" && (inside(t.full,fixed) || inside(t.real,fixed)) { return true }
+        }
+    }
+    false
+}
+
+fn folder(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? { return false }
+    st.kind is .Dir
+}
+
+// Scan one short-option cluster. Letters in values take the rest of the word.
+fn cluster_at(w: str, wanted: str, values: str) -> u64 {
+    if w.starts_with("--") { return w.len() }
+    for i in 1..w.len() {
+        if has_byte(wanted,w.byte(i)) { return i }
+        if has_byte(values,w.byte(i)) { break }
+    }
+    w.len()
+}
+
+// Resolve each written path once. Every rule then compares the same strings.
+fn write_targets(e: ToolEvent, base: str, c: Command) -> Vec<Target> needs { std.sys.Fs, std.sys.Env } {
+    let out = Vec.new<Target>()
+    if e.file_path != "" && one(e.tool_name,["Write","Edit","MultiEdit","NotebookEdit","write","edit","write_file","edit_file",
+        "replace_file_content","write_to_file","WriteFile","EditFile","Create","ApplyPatch"]) {
+        add_target(base,"",e.file_path,false,mut out)
+    }
+    for path in c.writes { add_target(base,c.directory,path,false,mut out) }
+    let at = command_index(c.argv)
+    if at >= c.argv.len() { return out }
+    let name = program_name(c.argv,at)
+    // Case-insensitive filesystems also run RM and Cp.
+    let folded = lower_ascii(name)
+    if folded != "" { name = move folded }
+    // Ordinary read commands need no filesystem lookups for write rules.
+    if one(name,["rm","cp","mv","ln","rsync","tee","truncate","sed","chmod","chown","install",
+        "touch","mkdir","rmdir","unlink"]) { command_writes(base,c,name,at + 1,mut out) }
+    out
+}
+
+fn command_writes(base: str, c: Command, name: str, start: u64, mut out: Vec<Target>) needs { std.sys.Fs, std.sys.Env } {
+    let a = c.argv
+    let dir = c.directory
+    let copies = one(name,["cp","mv","ln","install"])
+    let inplace = name != "sed"
+    let recursive = name == "mv"
+    let folders = false
+    let flags = true
+    let destination = ""
+    let into = false
+    let operands = Vec.new<str>()
+    let i = start
+    while i < a.len() {
+        let w = a[i]
+        i += 1
+        if flags && w == "--" { flags = false; continue }
+        if !flags || !w.starts_with("-") || w == "-" { operands.push(w.clone()); continue }
+        if name == "sed" {
+            if w.starts_with("--i") || cluster_at(w,"iI","ef") < w.len() { inplace = true }
+            // A script file is only read.
+            else if one(w,["--file","--expression"]) || cluster_at(w,"ef","") == w.len() - 1 { i += 1 }
+        } else if copies {
+            let values: str = if name == "install" { "mogS" } else { "S" }
+            let at = cluster_at(w,"t",values)
+            if at + 1 < w.len() { destination = w[at + 1..].clone() }
+            else if w.starts_with("--t") && w.contains("=") { destination = operand(w) }
+            else if (at < w.len() || w.starts_with("--t")) && i < a.len() { destination = a[i].clone(); i += 1 }
+            else {
+                if name == "install" && (w == "--directory" || cluster_at(w,"d",values) < w.len()) { folders = true }
+                if cluster_at(w,values,"") == w.len() - 1 { i += 1 }
+            }
+            if destination != "" { into = true }
+        } else if one(name,["rm","chmod","chown"]) {
+            if w == "--recursive" || cluster_at(w,if name == "rm" { "rR" } else { "R" },"") < w.len() { recursive = true }
+        } else if (name == "touch" && cluster_at(w,"rtd","") == w.len() - 1) ||
+            (name == "truncate" && cluster_at(w,"rs","") == w.len() - 1) || (one(name,["touch","truncate"]) && w == "--reference") { i += 1 }
+    }
+    if !inplace || operands.is_empty() { return }
+    // mv also removes its sources. For copy-like commands only the destination
+    // changes, except for directory creation with install -d.
+    if (copies || name == "rsync") && !folders {
+        if destination == "" {
+            // A lone ln operand creates its link in the working directory.
+            if operands.len() > 1 { destination = operands.pop() ?? "" }
+            else if name == "ln" { destination = "." }
+            else { destination = operands[0].clone() }
+            into = operands.len() > 1 || one(destination,[".",".."]) || destination.ends_with("/") ||
+                folder(std.path.join(std.path.join(base,dir),home_path(destination)))
+        }
+        add_target(base,dir,destination,false,mut out)
+        // Copying into a directory writes under each source's own name.
+        if into {
+            for source in operands { add_target(base,dir,std.path.join(destination,base_name(source)),false,mut out) }
+        }
+        if name != "mv" { return }
+    }
+    for path in operands { add_target(base,dir,path,recursive,mut out) }
+}

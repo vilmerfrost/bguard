@@ -120,10 +120,15 @@ fn loop_body(s: str, mut i: u64, depth: u64, dir: str,
     directory
 }
 
+fn quoted(raw: str) -> bool {
+    has_byte(raw,39) || has_byte(raw,'"') || has_byte(raw,'\\') || has_byte(raw,96)
+}
+
 // Expand simple comma alternatives without walking the filesystem. Charge
 // the same byte budget as parameter and loop expansion before allocating.
 fn arguments(w: str, raw: str, mut argv: Vec<str>, mut vars: ShellVars) fails { Invalid } {
-    if w == raw && w.contains(",") && !w.contains("$$") {
+    // A leading tilde is already expanded in w. Quoted braces stay literal.
+    if w.contains(",") && !raw.contains("$$") && (w == raw || (raw.starts_with("~") && !quoted(raw))) {
         if (try w.find("{")) is .Ok(left) {
             if (try w.find_from("}",left + 1)) is .Ok(right) {
                 let choices = w[left + 1..right].clone()
@@ -142,6 +147,35 @@ fn arguments(w: str, raw: str, mut argv: Vec<str>, mut vars: ShellVars) fails { 
         }
     }
     argv.push(w.clone())
+}
+
+// Step over "function NAME", "coproc [NAME]" and "time" before a block. The
+// commands inside then get their own checks.
+fn named_block(s: str, mut i: u64) -> bool {
+    let j = i
+    if keyword(s,i,"function") {
+        j += 8
+        spaces(s,mut j)
+        while j < s.len() && !separator(peek(s,j)) { j += 1 }
+        i = j
+        return true
+    }
+    if keyword(s,i,"coproc") {
+        j += 6
+        spaces(s,mut j)
+        i = j
+        while ident_byte(peek(s,j),j == i) { j += 1 }
+        spaces(s,mut j)
+        if keyword(s,j,"{") { i = j }
+        return true
+    }
+    if !keyword(s,i,"time") { return false }
+    j += 4
+    spaces(s,mut j)
+    if keyword(s,j,"-p") { j += 2; spaces(s,mut j) }
+    if !keyword(s,j,"{") { return false }
+    i = j
+    true
 }
 
 fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: Vec<Command>, mut vars: ShellVars) -> str fails { Invalid } {
@@ -192,7 +226,7 @@ fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: V
         let control = for key in ["if","then","elif","else","fi","while","until","!","{","}","done","esac"] {
             if keyword(s,i,key) { i += key.len(); break true }
         } else { false }
-        if control { continue }
+        if control || named_block(s,mut i) { continue }
         let c = Command { depth, directory: directory.clone() }
         let body = ""
         let first_doc = docs.len()
