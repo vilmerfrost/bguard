@@ -235,7 +235,7 @@ fn layered_cli(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { 
     // A policy error returns before hook reads stdin. Do not race a
     // write against that early exit. Still require the exact policy denial.
     let missing = cli_fixture(hook_args,"","")?
-    if !successful(missing) || !missing.stdout.contains("policy - missing or invalid policy") { return false }
+    if !successful(missing) || !missing.stdout.contains("policy - missing policy directory") || missing.stdout.contains("local-cli") { return false }
     std.sys.Fs.make_dir_all(b)?
     let rule = "[[rules]]\nid='project'\nmatch_cmd='project-tool'\nmatch_arg='verify'\naction='allow'"
     std.sys.write_text("$b/10.toml",rule)?

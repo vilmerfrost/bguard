@@ -311,7 +311,7 @@ fn flag_order_permutations(cmd: str) -> Vec<str> {
     let cmds = parse_shell(cmd) ?? { return out }
     if cmds.len() != 1 { return out }
     let c = cmds[0]
-    if c.dynamic || !c.redirects.is_empty() || !c.wrappers.is_empty() || !c.assignments.is_empty() || c.argv.len() < 4 {
+    if c.dynamic || !c.redirects.is_empty() || !c.wrappers.is_empty() || !c.assignments.is_empty() || c.argv.len() < 3 {
         return out
     }
     let a = c.argv

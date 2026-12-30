@@ -177,11 +177,24 @@ fn v340_diagnostics_and_preflight_cases(base: str) -> bool needs { std.sys.Fs, s
         audit_line.cause != "flag_limit" || !audit_line.replacement.contains("btest") ||
         !audit_line.explain_cmd.contains("bguard explain") || audit_line.explain_cmd.contains("--jobs 7") { return false }
 
-    // 5. Missing policy dir/file is explicitly disclosed; empty dir disclosed as empty in layers.
+    // 5. Missing policy dir/file is explicitly disclosed in explain, check, and hook; empty dir disclosed as empty in layers.
     let miss_file = cli_fixture(["explain", "--policy", "$dir/nope.toml", "--cmd", "git status", "--json"], "", dir)?
     if miss_file.status != (std.sys.Exit.Code { code: 2 }) || !miss_file.stdout.contains("missing policy file") { return false }
     let miss_dir = cli_fixture(["explain", "--policy-dir", "$dir/nope-dir", "--cmd", "git status", "--json"], "", dir)?
     if miss_dir.status != (std.sys.Exit.Code { code: 2 }) || !miss_dir.stdout.contains("missing policy directory") { return false }
+    let chk_miss = cli_fixture(["check", "--policy", "$dir/absent.toml", "--json"],
+        r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#, dir)?
+    if chk_miss.status != (std.sys.Exit.Code { code: 2 }) || !chk_miss.stdout.contains("missing policy file") ||
+        !chk_miss.stdout.contains("absent.toml") || chk_miss.stdout.contains(dir) { return false }
+    let chk_miss_dir = cli_fixture(["check", "--policy-dir", "$dir/absent-dir", "--json"],
+        r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#, dir)?
+    if chk_miss_dir.status != (std.sys.Exit.Code { code: 2 }) || !chk_miss_dir.stdout.contains("missing policy directory") { return false }
+    let hk_miss = cli_fixture(["hook", "--provider", "claude", "--policy", "$dir/absent.toml"],
+        r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#, dir)?
+    if !successful(hk_miss) || !hk_miss.stdout.contains("missing policy file") || hk_miss.stdout.contains("absent.toml") { return false }
+    let hk_miss_dir = cli_fixture(["hook", "--provider", "claude", "--policy-dir", "$dir/absent-dir"],
+        r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#, dir)?
+    if !successful(hk_miss_dir) || !hk_miss_dir.stdout.contains("missing policy directory") || hk_miss_dir.stdout.contains("absent-dir") { return false }
     let empty_ex = cli_fixture(["explain", "--policy-dir", empty_dir.clone(), "--cmd", "git status", "--json"], "", dir)?
     if !successful(empty_ex) || !empty_ex.stdout.contains("\"status\":\"empty\"") { return false }
 
@@ -281,6 +294,31 @@ expect = "allow"
     if !successful(by_rule) || !by_rule.stdout.contains("\"total\":1") { return false }
     let perms = cli_fixture(["test-policy", clean.clone(), "--flag-order", "--only-failures"], "", dir)?
     if !successful(perms) || !perms.stdout.contains("0 failures (total=4 ") { return false }
+
+    // 2-option commands (3 tokens: executable + 2 flags) are properly permuted by --flag-order.
+    let two_opt = "$dir/two-opt.toml"
+    std.sys.write_text(two_opt, r#"[[rules]]
+id = "flag-a"
+action = "deny"
+match_cmds = ["demo"]
+flag_names = ["--a"]
+flag_allowed_values = ["2"]
+
+[[tests]]
+name = "two boolean flags"
+cmd = "demo --quiet --brief"
+expect = "allow"
+
+[[tests]]
+name = "two equals flags"
+cmd = "demo --a=1 --b=2"
+expect = "deny"
+expect_rule = "flag-a"
+"#)?
+    let p_bool = cli_fixture(["test-policy", two_opt.clone(), "--filter", "two boolean flags", "--flag-order", "--json"], "", dir)?
+    if !successful(p_bool) || !p_bool.stdout.contains("\"total\":2") { return false }
+    let p_eq = cli_fixture(["test-policy", two_opt.clone(), "--filter", "two equals flags", "--flag-order", "--json"], "", dir)?
+    if !successful(p_eq) || !p_eq.stdout.contains("\"total\":2") { return false }
 
     // Mode-specific --help on every subcommand.
     for pair in [
@@ -437,9 +475,16 @@ test "v3.4.0 denial diagnostics, missing policy disclosure, preflight exit-code 
                 pick(cm, ["policy_line"])? == "2" && field_str(cm, "cause") == "flag_limit"
         }
 
-        // Missing file/dir disclosure and empty dir layer disclosure.
+        // Missing file/dir disclosure in explain, check, and hook, plus empty dir layer disclosure.
         assert captured(["explain", "--policy", "$root/nope.toml", "--cmd", "git status", "--json"], "", 2)?.contains("missing policy file")
         assert captured(["explain", "--policy-dir", "$root/nope-dir", "--cmd", "git status", "--json"], "", 2)?.contains("missing policy directory")
+        let chk_absent = captured(["check", "--policy", "$root/absent.toml", "--json"], r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#, 2)?
+        assert chk_absent.contains("missing policy file") && chk_absent.contains("absent.toml") && !chk_absent.contains(root)
+        assert captured(["check", "--policy-dir", "$root/absent-dir", "--json"], r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#, 2)?.contains("missing policy directory")
+        let hk_absent = captured(["hook", "--provider", "claude", "--policy", "$root/absent.toml"], r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#, 0)?
+        assert hk_absent.contains("missing policy file") && !hk_absent.contains("absent.toml")
+        let hk_absent_dir = captured(["hook", "--provider", "claude", "--policy-dir", "$root/absent-dir"], r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#, 0)?
+        assert hk_absent_dir.contains("missing policy directory") && !hk_absent_dir.contains("absent-dir")
         assert captured(["explain", "--policy-dir", empty_dir.clone(), "--cmd", "git status", "--json"], "", 0)?.contains("\"status\":\"empty\"")
 
         // Policy denial marks refused=true for btelemetry.Outcome.Refused.
@@ -530,6 +575,29 @@ expect = "allow"
         assert captured(["test-policy", clean.clone(), "--filter", "high jobs", "--json"], "", 0)?.contains("\"total\":1")
         assert captured(["test-policy", clean.clone(), "--rule", "jobs-cap", "--json"], "", 0)?.contains("\"total\":1")
         assert captured(["test-policy", clean.clone(), "--flag-order", "--only-failures"], "", 0)?.contains("0 failures (total=4 ")
+        assert flag_order_permutations("demo --quiet --brief") == ["demo --brief --quiet"]
+        assert flag_order_permutations("demo --a=1 --b=2") == ["demo --b=2 --a=1"]
+        let two_opt = "$root/two-opt.toml"
+        std.sys.write_text(two_opt, r#"[[rules]]
+id = "flag-a"
+action = "deny"
+match_cmds = ["demo"]
+flag_names = ["--a"]
+flag_allowed_values = ["2"]
+
+[[tests]]
+name = "two boolean flags"
+cmd = "demo --quiet --brief"
+expect = "allow"
+
+[[tests]]
+name = "two equals flags"
+cmd = "demo --a=1 --b=2"
+expect = "deny"
+expect_rule = "flag-a"
+"#)?
+        assert captured(["test-policy", two_opt.clone(), "--filter", "two boolean flags", "--flag-order", "--json"], "", 0)?.contains("\"total\":2")
+        assert captured(["test-policy", two_opt.clone(), "--filter", "two equals flags", "--flag-order", "--json"], "", 0)?.contains("\"total\":2")
 
         assert is_help_request(["policy", "lint", "--help"])
         assert is_help_request(["--help", "policy", "lint"])

@@ -277,7 +277,7 @@ fn hook_tracked(o: Options, p: Policy, bytes: std.bytes.Bytes, mut refused: bool
         let raw = bytes.to_str() ?? { fail Invalid { reason: "invalid input encoding" } }
         e = normalize(raw,o.provider)?
         if o.state != "" {
-            let scoped = scoped_policy(o,e.cwd) ?? { return deliver(o,e,deny("policy","missing or invalid policy"),e.provider) }
+            let scoped = try { scoped_policy(o,e.cwd)? } catch { Invalid { reason } => return deliver(o,e,policy_error(o,reason),e.provider) }
             scoped.image = inspection_image(e.command)
             hook_verdict(o,e,scoped)
         } else if o.stream { evaluate(e,p) } else {
@@ -396,7 +396,11 @@ struct CaseFailure {
 }
 
 fn policy_error(o: Options, reason: str) -> Verdict {
-    if one(o.mode,["explain","test-policy","policy-lint"]) && reason != "" { return deny("policy",reason) }
+    if one(o.mode,["check","explain","test-policy","policy-lint"]) && reason != "" { return deny("policy",reason) }
+    if o.mode == "hook" {
+        if reason.contains("missing policy file") { return deny("policy","missing policy file") }
+        if reason.contains("missing policy directory") { return deny("policy","missing policy directory") }
+    }
     deny("policy","missing or invalid policy")
 }
 
