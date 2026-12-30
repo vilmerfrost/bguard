@@ -689,7 +689,7 @@ fn usage_reason(a: Vec<str>) -> str {
     }
     if one(mode,["replay","diff-policy"]) && !seen.contains("--log") { return "missing flag --log" }
     if mode == "explain" && !seen.contains("--cmd") && !seen.contains("--file") { return "missing flag --cmd or --file" }
-    if mode == "policy-lint" { return "missing flag --policy, --policy-dir, or --always-policy-dir" }
+    if mode == "policy-lint" { return "missing flag --policy, --policy-dir, --always-policy-file, or --always-policy-dir" }
     if one(mode,["replay","test-policy"]) { return "missing flag --policy or --policy-dir" }
     "invalid arguments"
 }

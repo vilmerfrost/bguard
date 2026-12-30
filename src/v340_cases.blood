@@ -608,7 +608,7 @@ expect_rule = "flag-a"
         assert help_text_for_args(["dispatch", "--help"]).contains("bguard dispatch —")
         assert help_text_for_args(["torture-check", "--help"]).contains("bguard torture-check —")
         assert usage_reason(["policy"]) == "missing policy subcommand (try: bguard policy lint)"
-        assert usage_reason(["policy", "lint"]) == "missing flag --policy, --policy-dir, or --always-policy-dir"
+        assert usage_reason(["policy", "lint"]) == "missing flag --policy, --policy-dir, --always-policy-file, or --always-policy-dir"
     }
 }
 

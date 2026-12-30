@@ -168,7 +168,7 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             else if k == "reason" { r.reason = move v }
             else if k == "deny_code" { r.deny_code = move v }
             else if k == "cause" { r.cause = move v }
-            else if k == "replacement" { r.replacement = if safe_inline_arg(v) { move v } else { "[redacted]" } }
+            else if k == "replacement" { r.replacement = bsafe.redact.redact(v) }
             else if k == "match_cmd" { r.cmd = move v }
             else if k == "match_exec" {
                 if v.contains("\\") || v.split("/").contains("..") || v.ends_with("/") || v == "." || v.ends_with("/.") ||

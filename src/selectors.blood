@@ -203,7 +203,7 @@ fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Targe
         if !hit { return false }
     }
     if !r.match_raw_globs.is_empty() && !any_text(r.match_raw_globs,e.command) { return false }
-    if r.features & RAW_REGEX != 0 && r.raw_regex is .Some(re) && !re.matches(e.command) { return false }
+    if r.features & RAW_REGEX != 0 && r.raw_regex is .Some(re) && !re.is_match_bytes_at(e.command,0) { return false }
     if r.features == 0 || r.features & (PIPES | REDIRECTS) != 0 {
         if r.stdin_from_pipe is .Some(want) {
             if e.command == "" || c.stdin_from_pipe != want { return false }

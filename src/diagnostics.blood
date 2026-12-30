@@ -137,13 +137,10 @@ fn policy_flag_fragment(o: Options, include_paths: bool) -> str {
 }
 
 fn build_explain_cmd(o: Options, v: Verdict, e: ToolEvent, redact_payload: bool) -> str {
-    let redact = redact_payload || v.cause == "flag_limit" || one(v.deny_code, ["secret", "policy", "event", "usage", "audit", "cwd", "escalate"])
     let flags = policy_flag_fragment(o, !one(v.deny_code, ["policy", "usage"]))
-    if e.command != "" {
-        let payload = if !redact && safe_inline_arg(e.command) { e.command.clone() } else { "<command>" }
-        return "bguard explain$flags --cmd '$payload'"
-    }
-    if e.file_path != "" {
+    // Only file events can carry a literal target. Command arguments are untrusted.
+    if e.command == "" && e.file_path != "" {
+        let redact = redact_payload || v.cause == "flag_limit" || one(v.deny_code, ["secret", "policy", "event", "usage", "audit", "cwd", "escalate"])
         let tool = if e.tool_name != "" && safe_inline_arg(e.tool_name) { " --tool ${e.tool_name}" } else { "" }
         let payload = if !redact && safe_inline_arg(e.file_path) { e.file_path.clone() } else { "<path>" }
         return "bguard explain$flags$tool --file '$payload'"
