@@ -110,7 +110,7 @@ fn safe_inline_arg(s: str) -> bool {
         if b < 32 || b >= 127 || b == 39 { return false }
     }
     for part in s.split(" ") {
-        if part != "" && !(bsafe.fence.check_path(fence(),operand(part)) is .Allow) { return false }
+        if part != "" && !(bsafe.fence.check_path(fence(),operand_view(part)) is .Allow) { return false }
     }
     for token in ["password","passwd","api_key","api-key","authorization","bearer",".env", ".ssh", ".aws", ".netrc", ".npmrc", ".pypirc", ".pfx", ".p12", ".pem", ".key", "credentials", "secret", "token"] {
         if lower_ascii(s).contains(token) { return false }

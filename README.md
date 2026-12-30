@@ -359,7 +359,7 @@ Run the commands in [AGENTS.md](AGENTS.md). All unit tests, torture checks and a
 
 ### Hook evaluation benchmark
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test --release -k P24 --show-output` or check line 95 of `./bguard torture-check --all`. The median of 501 decisions must stay below 100,000 ns. The ten commands cover both permitted and blocked calls under 50 compiled rules. Timing includes parsing, filesystem checks and routing. It excludes process startup, policy compilation and JSON transport.
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test --release -k P24 --show-output` or check line 95 of `./bguard torture-check --all`. The unit test reports both full hook and rule selection medians. It gates rule selection at 100,000 ns and verifies zero buffer copies for a nonmatching rule with a long argument. Release torture check 95 enforces the same limit on 501 full hook decisions. The ten commands cover both permitted and blocked calls under 50 compiled rules. Timing includes parsing, filesystem checks and routing. It excludes process startup, policy compilation and JSON transport.
 
 ### Cold dispatch benchmark
 

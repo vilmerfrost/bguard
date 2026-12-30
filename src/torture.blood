@@ -302,7 +302,7 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     results.push(mandatory)
     names.push("lint and redaction of protected hints")
     results.push(invalid_cases_350())
-    let latency = hook_p50() ?? std.u64.MAX
+    let latency = hook_p50(false) ?? std.u64.MAX
     names.push("P24 50-rule hook evaluation p50=$latency ns (<100000 ns)")
     results.push(latency < 100000)
     let passed: u64 = 0
