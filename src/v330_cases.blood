@@ -84,6 +84,8 @@ fn codex_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { 
         let error = if mode == "hook" { "invalid or oversized input" } else { "invalid event" }
         if !successful(bad) || !codex_block(bad.stdout,"event",error) { return false }
     }
+    let allowed = cli_fixture(["check","--provider","codex"],provider_event("codex",root,"git status",false),root)?
+    if !successful(allowed) || allowed.stdout != "{}\n" { return false }
     let check = cli_fixture(["check","--provider","codex"],secret,root)?
     let diagnostic = object_fields(check.stdout)?
     if check.status != (std.sys.Exit.Code { code: 2 }) || string_value(pick(diagnostic,["deny_code"])?)? != "secret" ||

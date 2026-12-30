@@ -10,7 +10,7 @@ Compile the bsafe fence once per policy. Keep both `.env*` and `.ssh` in the ext
 
 Use `diff-policy OLD NEW --log EVENTS.jsonl [--json]` with raw provider events. Keep physical line numbers and show only routed decision changes. Count invalid input separately and exit 2 on invalid or empty input. Preserve `defer` and never launch children. Keep `test FILE` as a test-policy alias.
 
-For Codex `hook` and `dispatch`, emit `{}` on allow and only `hookSpecificOutput` on a native block. Extra fields can invalidate a denial. Keep top-level `deny_code` and `reason` on blocked `check` calls. Preserve escalation child output verbatim.
+For Codex `hook`, `dispatch` and `check`, emit `{}` and exit 0 on allow. For native blocks in `hook` and `dispatch`, emit only `hookSpecificOutput`. Extra fields can invalidate a denial. Keep top-level `deny_code` and `reason` on blocked `check` calls. Preserve escalation child output verbatim.
 
 For `hook --provider codex`, route after the firewall. Deny a selected escalation with a host review reason and record the escalation in audit. Never emit an unsupported ask decision. Keep native delivery at exit 0 and use the fixed hook-codex telemetry label.
 
@@ -24,7 +24,7 @@ Use Blood 0.0.28. Keep the implementation and tests 0% Python. Never execute eve
 
 Keep the bsafe and btelemetry 0.2.0 pins in sync with README.md and package.lock. Do not edit the dependency checkout. Do not put personal paths or private names in source, docs or fixtures. Keep this repository local. Update the relevant documentation with each change.
 
-Keep the CLI exit contracts separate. `check` exits 2 on a block. `hook --provider claude` exits 0 after writing a native deny decision. Claude and Cursor allows must remain `{}`. Load the explicit policy file first. Append each repeatable `--policy-dir` in CLI order and sort fragments within it. Share ID checks and limits across all files. Reject malformed files, duplicate IDs and links. Keep marker and environment predicates free of subprocesses. Preserve the bsafe fence and hard command blocks before policy allows. Keep denial codes in diagnostic and audit JSON.
+Keep the CLI exit contracts separate. `check` exits 2 on a block. `hook --provider claude` exits 0 after writing a native deny decision. Claude, Codex and Cursor allows must remain `{}`. Load the explicit policy file first. Append each repeatable `--policy-dir` in CLI order and sort fragments within it. Share ID checks and limits across all files. Reject malformed files, duplicate IDs and links. Keep marker and environment predicates free of subprocesses. Preserve the bsafe fence and hard command blocks before policy allows. Keep denial codes in diagnostic and audit JSON.
 
 Use `hook` and `dispatch` with an explicit provider from `claude`, `codex`, `antigravity`, `muse`, `droid`, `opencode` and `generic`. Preserve the existing Cursor and MCP adapters for check and replay. See README for the wire contracts. Only a selected escalation may use the process service.
 
