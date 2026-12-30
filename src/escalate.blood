@@ -97,8 +97,8 @@ fn escalation_matches(r: Escalation, e: ToolEvent, commands: Vec<Command>, dest:
     true
 }
 
-// Keep the firewall verdict for explain. Only dispatch, explain and inline
-// policy cases probe escalation conditions. No diagnostic ever runs a child.
+// Keep the firewall verdict for explain. Dispatch, Codex hooks and policy
+// simulations share this selection. Only dispatch can launch a child.
 fn route(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let dest = Destinations {}
     let v = evaluate_with_targets(e,p,mut dest)

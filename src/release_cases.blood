@@ -104,7 +104,7 @@ fn dispatch_markers(root: str) -> bool needs { std.sys.Process, std.sys.Fs } fai
     let args: Vec<str> = ["dispatch","--provider","codex","--policy",policy.clone(),"--escalate-cmd","/usr/bin/env"]
     let out = cli_fixture(args,r#"{"command":"git status","cmd":"git status"}"#,root)?
     let lines = out.stdout.split("\n")
-    successful(out) && lines.contains("BGUARD_VERSION=3.2.5") && lines.contains("BGUARD_DISPATCHED=1") &&
+    successful(out) && lines.contains("BGUARD_VERSION=3.3.0") && lines.contains("BGUARD_DISPATCHED=1") &&
         lines.contains("GUARD_MODE=strict") && !lines.contains("BGUARD_VERSION=old") && !lines.contains("BGUARD_DISPATCHED=0")
 }
 
@@ -141,7 +141,7 @@ test "dispatch replaces stale marker variables" {
         std.sys.Env.TestControl.set("BGUARD_VERSION","stale")
         std.sys.Env.TestControl.set("KEEP","yes")
         let vars = dispatch_env()?
-        assert vars.contains("BGUARD_DISPATCHED=1") && vars.contains("BGUARD_VERSION=3.2.5")
+        assert vars.contains("BGUARD_DISPATCHED=1") && vars.contains("BGUARD_VERSION=3.3.0")
         assert vars.contains("KEEP=yes") && !vars.contains("BGUARD_VERSION=stale") && !vars.contains("BGUARD_DISPATCHED=0")
     }
 }

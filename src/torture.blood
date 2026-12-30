@@ -190,6 +190,9 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     let reports = report_cases(dir.path()) ?? false
     let simulation = simulation_cases(std.path.join(dir.path(),"simulation")) ?? false
     let physical = physical_cases(std.path.join(dir.path(),"physical")) ?? false
+    let physical_root = std.sys.Fs.resolve(dir.path()) ?? dir.path().clone()
+    let diff = diff_cases(physical_root) ?? false
+    let codex = codex_cases(physical_root) ?? false
     let inspection = inspection_cases(std.path.join(dir.path(),"inspection")) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
@@ -265,6 +268,12 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     results.push(simulation)
     names.push("distinct check input errors")
     results.push(input_cases() ?? false)
+    names.push("compiled fence including public SSH keys and env examples")
+    results.push(fence_cases())
+    names.push("diff-policy routed changes and invalid events")
+    results.push(diff)
+    names.push("Codex PreToolUse hook decisions and receipts")
+    results.push(codex)
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

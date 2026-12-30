@@ -13,7 +13,7 @@ fn inside(root: str, absolute: str) -> bool {
 
 // Match the configured spelling relative to the event, even after a shell cd.
 // A PATH lookup is distinct from an explicit path to a local program.
-fn exec_matches(selector: str, cwd: str, c: Command, policy: bsafe.fence.FencePolicy) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn exec_matches(selector: str, cwd: str, c: Command, policy: bsafe.fence.CompiledFence) -> bool needs { std.sys.Fs, std.sys.Env } {
     if c.argv.is_empty() { return false }
     let program = c.argv[0]
     if !program.contains("/") { return program == selector }
@@ -67,7 +67,7 @@ fn pinned_bytes(fd: std.os.Fd, expected: str) -> bool needs { std.sys.Fs } fails
     true
 }
 
-fn verified_exec(r: Rule, base: str, c: Command, policy: bsafe.fence.FencePolicy) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn verified_exec(r: Rule, base: str, c: Command, policy: bsafe.fence.CompiledFence) -> bool needs { std.sys.Fs, std.sys.Env } {
     // PATH resolution belongs to the calling shell. Require an explicit file.
     if c.argv.is_empty() || !c.argv[0].contains("/") { return false }
     let dir = directory_path(policy,base,c.directory) ?? { return false }
@@ -180,7 +180,7 @@ fn exempt_argument(p: Policy, e: ToolEvent, base: str, c: Command, root: str, wo
     }
     for r in p.rules {
         if r.action != "allow" || r.allow_secret_globs.is_empty() { continue }
-        if !matches(r,e,base,c,targets,dest) ||
+        if !matches(p.guard,r,e,base,c,targets,dest) ||
             !(triggered(r,root) ?? false) { continue }
         let program = c.argv[0]
         if program.contains("/") {

@@ -27,6 +27,8 @@ pub struct Escalation {
 }
 
 pub struct Policy {
+    // Compile once for all events and operands evaluated under this policy.
+    priv guard: bsafe.fence.CompiledFence = bsafe.fence.CompiledFence.new(fence()),
     // Supplied by the host only. No TOML or event field can set this.
     image: Option<std.sys.FileId> = .None,
     // off marks a repository whose scope skips policy, as opposed to no policy.
@@ -50,23 +52,24 @@ fn deny(id: str, reason: str) -> Verdict {
     Verdict { action: "deny", rule: id.clone(), deny_code: id.clone(), reason: reason.clone() }
 }
 
+// Keep example env files and public SSH keys fenced despite bsafe exceptions.
 fn fence() -> bsafe.fence.FencePolicy {
-    bsafe.fence.FencePolicy { extra_deny_globs: [".env*",".ssh",".aws",".netrc",".npmrc",".pypirc","*.pfx","*.p12","*.pem","*.key"] }
+    bsafe.fence.FencePolicy { extra_deny_globs: [".env*",".ssh"] }
 }
 
 // Check the user spelling before folding .., then check the link destination.
 // resolve keeps missing suffixes, so writes through directory links work too.
-fn checked_path(policy: bsafe.fence.FencePolicy, root: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
-    if !(bsafe.fence.check_path(policy,path) is .Allow) { fail Invalid {} }
+fn checked_path(policy: bsafe.fence.CompiledFence, root: str, path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    if !policy.is_allowed(path) { fail Invalid {} }
     let full = std.path.join(root,path)
     let real = std.sys.Fs.resolve(full) ?? std.path.normalize(full)
-    if real != full && !(bsafe.fence.check_path(policy,real) is .Allow) { fail Invalid {} }
+    if real != full && !policy.is_allowed(real) { fail Invalid {} }
     let st = std.sys.Fs.stat(real) ?? { return real }
     if !link_allowed(root,real,st) { fail Invalid {} }
     real
 }
 
-fn safe_path(policy: bsafe.fence.FencePolicy, root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn safe_path(policy: bsafe.fence.CompiledFence, root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     path == "" || (try checked_path(policy,root,path)).is_ok()
 }
 
@@ -80,7 +83,7 @@ fn link_allowed(root: str, real: str, st: std.sys.Stat) -> bool needs { std.sys.
         real.starts_with("/opt/homebrew/") || real.starts_with("/nix/")
 }
 
-fn directory_path(policy: bsafe.fence.FencePolicy, root: str, dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+fn directory_path(policy: bsafe.fence.CompiledFence, root: str, dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
     if dir == "" || dir == "." { return root.clone() }
     checked_path(policy,root,dir)?
 }
@@ -94,9 +97,9 @@ fn operand(w: str) -> str {
 
 // Most words name nothing on disk. root is already physical, so one lookup of
 // a plain leaf replaces a readlink of every parent. Links take the full path.
-fn safe_word(policy: bsafe.fence.FencePolicy, root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn safe_word(policy: bsafe.fence.CompiledFence, root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if w == "" || w == "." || w == ".." || w.contains("/") { return safe_path(policy,root,w) }
-    if !(bsafe.fence.check_path(policy,w) is .Allow) { return false }
+    if !policy.is_allowed(w) { return false }
     let full = std.path.join(root,w)
     let st = try { std.sys.Fs.stat(full)? } catch {
         std.sys.IoError { kind, .. } => return kind is .NotFound || safe_path(policy,root,w)
@@ -105,7 +108,7 @@ fn safe_word(policy: bsafe.fence.FencePolicy, root: str, w: str) -> bool needs {
     link_allowed(root,full,st)
 }
 
-fn safe_argument(policy: bsafe.fence.FencePolicy, root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn safe_argument(policy: bsafe.fence.CompiledFence, root: str, w: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !safe_word(policy,root,w) { return false }
     let part = operand(w)
     if w.contains(":") {
@@ -164,7 +167,7 @@ fn risky_push(a: Vec<str>, verb: u64) -> str {
     ""
 }
 
-fn git_command(policy: bsafe.fence.FencePolicy, a: Vec<str>, root: str) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+fn git_command(policy: bsafe.fence.CompiledFence, a: Vec<str>, root: str) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let dir = root.clone()
     let i: u64 = 1
     while i < a.len() {
@@ -244,7 +247,7 @@ fn protected_operand(where: str, value: str) -> Verdict {
     deny("secret", "$where$label is fenced or links to a protected file. Use a public example file or a managed reference.")
 }
 
-fn hard(policy: bsafe.fence.FencePolicy, c: Command, cwd: str, p: Policy, e: ToolEvent, dest: Destinations, targets: Vec<Target>) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+fn hard(policy: bsafe.fence.CompiledFence, c: Command, cwd: str, p: Policy, e: ToolEvent, dest: Destinations, targets: Vec<Target>) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let a = c.argv
     if !a.is_empty() && lower_ascii(base_name(a[0])) == "bgit" && a.contains("--no-fence") {
         return deny("secret","bgit --no-fence disables the bsafe secret fence. Remove --no-fence and keep the fence enabled.")
@@ -349,13 +352,13 @@ fn triggered(r: Rule, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } fails 
 
 // base is the physical event directory and targets the paths c writes. Both
 // are resolved once for all rules.
-fn matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, dest: Destinations) -> bool needs { std.sys.Fs, std.sys.Env } {
+fn matches(policy: bsafe.fence.CompiledFence, r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, dest: Destinations) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !r.tools.is_empty() && !r.tools.contains(e.tool_name) { return false }
     if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) {
         if r.action == "allow" || !c.wrappers.contains(r.cmd) { return false }
     }
-    if r.exec != "" && !exec_matches(r.exec,base,c,dest.fence_policy) { return false }
-    if (r.match_exec_sha256 != "" || r.require_exec_outside_cwd) && !verified_exec(r,base,c,dest.fence_policy) { return false }
+    if r.exec != "" && !exec_matches(r.exec,base,c,policy) { return false }
+    if (r.match_exec_sha256 != "" || r.require_exec_outside_cwd) && !verified_exec(r,base,c,policy) { return false }
     if r.arg != "" {
         if c.argv.len() < 2 { return false }
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
@@ -379,17 +382,16 @@ fn file_matches(pattern: str, e: ToolEvent, dest: Destinations) -> bool {
 }
 
 struct Destinations {
-    fence_policy: bsafe.fence.FencePolicy = fence(),
     home: str = "", relative: str = "", resolved: str = "",
     base: str = "", written: Vec<Vec<Target>> = [],
     inspection: Inspection = Inspection {},
 }
 
 fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
-    let policy = dest.fence_policy
-    if e.cwd.len() > 4096 || !(bsafe.fence.check_path(policy,e.cwd) is .Allow) { return deny("cwd","unsafe working directory") }
+    let policy = p.guard
+    if e.cwd.len() > 4096 || !policy.is_allowed(e.cwd) { return deny("cwd","unsafe working directory") }
     let root = try { std.sys.Fs.resolve(e.cwd)? } catch { std.sys.IoError { .. } => return deny("cwd","unresolved working directory") }
-    if !(bsafe.fence.check_path(policy,root) is .Allow) { return deny("cwd","unsafe working directory") }
+    if !policy.is_allowed(root) { return deny("cwd","unsafe working directory") }
     dest.base = root.clone()
     let file = Target { full: "", real: "", below: false }
     if e.file_path != "" {
@@ -419,8 +421,8 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -
     let best = Verdict {}
     let selected = false
     for r in p.rules {
-        let hit = cmds.is_empty() && matches(r,e,root,Command {},dest.written[0],dest)
-        for i in 0..cmds.len() { if matches(r,e,root,cmds[i],dest.written[i],dest) { hit = true; break } }
+        let hit = cmds.is_empty() && matches(policy,r,e,root,Command {},dest.written[0],dest)
+        for i in 0..cmds.len() { if matches(policy,r,e,root,cmds[i],dest.written[i],dest) { hit = true; break } }
         if hit {
             let active = triggered(r,root) ?? { return deny("predicate","cannot inspect rule condition") }
             if !active { continue }

@@ -132,7 +132,8 @@ test "one lookup of a plain word keeps the link checks" {
         std.sys.Fs.symlink("client.pem","$root/link")?
         std.sys.Fs.symlink("plain","$root/fine")?
         std.sys.Fs.link_os(std.path.OsPath.from_str("$root/client.pem"),std.path.OsPath.from_str("$root/twin"))?
-        for word in ["plain","fine","missing","."] { assert safe_word(fence(),root,word) && safe_path(fence(),root,word) }
-        for word in ["client.pem","link","twin",".env"] { assert !safe_word(fence(),root,word) && !safe_path(fence(),root,word) }
+        let guard = bsafe.fence.CompiledFence.new(fence())
+        for word in ["plain","fine","missing","."] { assert safe_word(guard,root,word) && safe_path(guard,root,word) }
+        for word in ["client.pem","link","twin",".env"] { assert !safe_word(guard,root,word) && !safe_path(guard,root,word) }
     }
 }

@@ -197,7 +197,9 @@ fn envelope(s: str, move levels: Vec<Map<str,Span>>, index: u64, mut e: ToolEven
     e.command = command_value(cmd)?
     e.file_path = string_value(file)?
     if name == "" && e.tool_name == "shell" && file != "" { e.tool_name = "file" }
-    if cmd != "" && !one(e.tool_name, ["shell","Bash","bash","Shell","exec","exec_command","run_command","shell_command","Execute","RunCommand","run_terminal_cmd","terminal","execute_command","ShellCommand","run_shell_command","shell_exec"]) { fail Invalid { reason: "unknown or incompatible tool" } }
+    // Codex can expose the local shell tool directly instead of its Bash alias.
+    let codex_shell = e.provider == "codex" && one(e.tool_name,["local_shell","command"])
+    if cmd != "" && !codex_shell && !one(e.tool_name, ["shell","Bash","bash","Shell","exec","exec_command","run_command","shell_command","Execute","RunCommand","run_terminal_cmd","terminal","execute_command","ShellCommand","run_shell_command","shell_exec"]) { fail Invalid { reason: "unknown or incompatible tool" } }
     if file != "" && !one(e.tool_name, ["file","Read","Write","Edit","MultiEdit","Grep","Glob","NotebookEdit","read","write","edit","read_file","write_file","edit_file","view_file","replace_file_content","write_to_file","ReadFile","WriteFile","EditFile","Create","ApplyPatch"]) { fail Invalid { reason: "unknown or incompatible tool" } }
     if e.provider == "auto" {
         e.provider = if m.spans.contains("CommandLine") || m.spans.contains("Path") { "antigravity" }

@@ -1,10 +1,16 @@
-# bguard maintenance v3.2.5
+# bguard maintenance v3.3.0
 
 For `explain` text, label the first line of an allow with `no policy loaded` only when `policy_loaded` and `scope_off` are both false. Show both policy flags in JSON. Keep text traces compact and show a distinct denial code. Use `explain --cwd DIR` for scope and event paths. Keep `--cwd` fenced. Only streams and batches pin the image at startup. Single events check identity for candidate inspection commands.
 
 Only a direct literal `explain` call to the running image may skip the outer argument fence for `--cmd` and `--file` values. Keep both space and equals forms in `options()`. Verify the first PATH candidate or the explicit path by file ID. Keep all other `bguard` operands fenced even under `allow_secret_globs`. Preserve metadata checks on the simulated file and apply policy before masking the trace. `check` takes stdin only. Keep the paired cases in `src/inspection_cases.blood`.
 
-Build with Blood 0.0.26. Check `bguard --version`, `bguard explain --help` and `bguard explain --cmd 'git status' --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.28. Check `bguard --version`, `bguard explain --help` and `bguard explain --cmd 'git status' --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+
+Compile the bsafe fence once per policy. Keep both `.env*` and `.ssh` in the extra globs. Block public SSH keys and env examples. Tests 80–82 verify these denials, all six allow/deny/escalate transitions and the direct Codex hook.
+
+Use `diff-policy OLD NEW --log EVENTS.jsonl [--json]` with raw provider events. Keep physical line numbers and show only routed decision changes. Count invalid input separately and exit 2 on invalid or empty input. Preserve `defer` and never launch children. Keep `test FILE` as a test-policy alias.
+
+For `hook --provider codex`, route after the firewall. Deny a selected escalation with a host review reason and record the escalation in audit. Never emit an unsupported ask decision. Keep native delivery at exit 0 and use the fixed hook-codex telemetry label.
 
 Replay borrows records from the validated log. Index nested envelopes in one validation pass. Check ignored strings for escaped NUL and validate encoded JSON separately. Share the event fence and physical file path across checks. Check both written and resolved paths for rules and escalation. Include the fixed directory itself for recursive writes. Keep policy diagnostics value-free. Include named failures only on test-policy mismatches. The hard denylist, policy precedence and host approval rules still apply.
 
@@ -12,9 +18,9 @@ Replay borrows records from the validated log. Index nested envelopes in one val
 
 Rule #1 is to run `blood guide` before editing Blood code. Read `blood guide std`, `blood guide packages`, `blood guide ffi` and `blood guide list`. Inspect the symbols with `blood show` and `blood map --hotspots`.
 
-Use Blood 0.0.26. Keep the implementation and tests 0% Python. Never execute event text. Keep functions at 450 lines or less. Use `provide { std.sys.Host }` only in main.blood or test blocks. Only use hang watchdogs of at least 5000 ms. Measure speed separately from pass criteria.
+Use Blood 0.0.28. Keep the implementation and tests 0% Python. Never execute event text. Keep functions at 450 lines or less. Use `provide { std.sys.Host }` only in main.blood or test blocks. Only use hang watchdogs of at least 5000 ms. Measure speed separately from pass criteria.
 
-Preserve the pinned bsafe revision and the local dependency setup in README.md. Do not edit the dependency checkout. Do not put personal paths or private names in source, docs or fixtures. Keep this repository local. Update the relevant documentation with each change.
+Keep the bsafe and btelemetry 0.2.0 pins in sync with README.md and package.lock. Do not edit the dependency checkout. Do not put personal paths or private names in source, docs or fixtures. Keep this repository local. Update the relevant documentation with each change.
 
 Keep the CLI exit contracts separate. `check` exits 2 on a block. `hook --provider claude` exits 0 after writing a native deny decision. Claude and Cursor allows must remain `{}`. Load the explicit policy file first. Append each repeatable `--policy-dir` in CLI order and sort fragments within it. Share ID checks and limits across all files. Reject malformed files, duplicate IDs and links. Keep marker and environment predicates free of subprocesses. Preserve the bsafe fence and hard command blocks before policy allows. Keep denial codes in diagnostic and audit JSON.
 
@@ -36,7 +42,7 @@ Treat empty profile fields and quoted hashes as data. Require a closed header st
 
 Share resolved write targets across rules and escalation. Test `deny_if_dir_nonempty` with hidden entries. Require a real, explicit executable for `match_exec_sha256` or `require_exec_outside_cwd`. Never grant a secret exemption on a failed check.
 
-Set `BGUARD_DISPATCHED=1` and the current `BGUARD_VERSION` in the child environment only. Keep `--audit` fail-closed. For `--audit-log`, append one private JSON line per deny or defer without command arguments or file contents. A logging failure must preserve the decision.
+Set `BGUARD_DISPATCHED=1` and the current `BGUARD_VERSION` in the child environment only. Keep `--audit` fail-closed. For `--audit-log`, append one private JSON line per deny, defer or direct Codex hook escalation without command arguments or file contents. A logging failure must preserve the decision.
 
 Run the following commands directly from this checkout.
 
@@ -47,8 +53,9 @@ blood test
 blood build --release -o ./bguard
 ./bguard --version
 ./bguard torture-check --all
+./bguard test example.toml
 ./bguard test-policy --policy example.toml --json
 bsynth scan --repo . --json
 ```
 
-Require zero lint findings, 109/109 unit tests, 79/79 torture checks, 32/32 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, 3,163 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Check 45 verifies physical repo scope. Checks 46–52 run one release-binary dispatch matrix per provider, including exact wire output, routing and bypass. Checks 53–55 cover launcher options, write destinations and unproven repo scope. Checks 56–63 cover the profile, launcher and Git options, aliases, child environment, executable checks, write routing and audit log. Checks 64–66 verify Group A in unregistered directories, project and override precedence, and scope diagnostics. Checks 67–68 cover 48 hostile explain calls, identity, live CLI decisions and trace redaction. Checks 69–79 cover parameter operands, compound endings, canonical system directories, JSON spans, glob parity, recursive writes, physical escalation paths and CLI diagnostics. Check 53 includes mixed-case launchers, `eval --`, `env -S` options and `git --attr-source`. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.
+Require zero lint findings, 112/112 unit tests, 82/82 torture checks, 32/32 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, 3,163 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Check 45 verifies physical repo scope. Checks 46–52 run one release-binary dispatch matrix per provider, including exact wire output, routing and bypass. Checks 53–55 cover launcher options, write destinations and unproven repo scope. Checks 56–63 cover the profile, launcher and Git options, aliases, child environment, executable checks, write routing and audit log. Checks 64–66 verify Group A in unregistered directories, project and override precedence, and scope diagnostics. Checks 67–68 cover 48 hostile explain calls, identity, live CLI decisions and trace redaction. Checks 69–79 cover parameter operands, compound endings, canonical system directories, JSON spans, glob parity, recursive writes, physical escalation paths and CLI diagnostics. Check 53 includes mixed-case launchers, `eval --`, `env -S` options and `git --attr-source`. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.

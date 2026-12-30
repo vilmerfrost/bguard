@@ -1,0 +1,83 @@
+namespace bguard
+
+fn fence_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = Policy {}
+    for pair in [(".ssh/id_rsa.pub",".ssh"),(".env.example",".env"),(".aws/credentials",".aws"),
+        (".netrc",".netrc"),("client.pem",".pem"),("cert.key",".key"),(".npmrc",".npmrc"),
+        (".pypirc",".pypirc"),("client.pfx",".pfx"),("client.p12",".p12")] {
+        let path = pair.0
+        for file in [true,false] {
+            let e = if file { ToolEvent { tool_name: "Read", file_path: path.clone() } }
+                else { ToolEvent { command: "cat $path" } }
+            let v = evaluate(e,p)
+            let label = if file { "File or link" } else { "Argument 2" }
+            if v.action != "deny" || v.rule != "secret" || v.deny_code != "secret" ||
+                v.reason != "$label (${pair.1}) is fenced or links to a protected file. Use a public example file or a managed reference." { return false }
+        }
+    }
+    evaluate(ToolEvent { command: "cat public.txt" },p).action == "allow"
+}
+
+test "compiled fence keeps public SSH keys, env examples and all eight built-ins blocked" {
+    provide { std.sys.Host } { assert fence_cases() }
+}
+
+test "diff-policy validates both positional policies and log flags" {
+    assert is_help_request(["diff-policy","--help"]) && is_help_request(["--help","diff-policy"])
+    assert telemetry_command(["diff-policy"]) == "diff-policy"
+    assert options(["test","example.toml"])?.mode == "test-policy"
+    for args in ["diff-policy old --log log","diff-policy old new","diff-policy old new --log",
+        "diff-policy old new --log a --log b","diff-policy old new --policy-dir dir --log a",
+        "diff-policy old new --log a --json --json","diff-policy old new --log a --provider codex"] {
+        assert (try options(args.split(" "))).is_err()
+    }
+}
+
+fn diff_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let old = "$root/old.toml"
+    let new = "$root/new.toml"
+    let log = "$root/events.jsonl"
+    std.sys.write_text(old,"[[rules]]\nid='prev'\nmatch_cmds=['one','two']\naction='deny'\n[[escalate]]\nname='before'\nmatch_commands=['three','four']\n")?
+    std.sys.write_text(new,"[[rules]]\nid='next'\nmatch_cmds=['three','five']\naction='deny'\n[[escalate]]\nname='after'\nmatch_commands=['two','six']\n")?
+    let records = [provider_event("codex",root,cmd,false).trim() for cmd in ["one","two","three","four","five","six","cat .ssh/id_rsa.pub","echo hidden"]]
+    std.sys.write_text(log,"\r\n${std.text.join(records,"\r\n")}")?
+    let args: Vec<str> = ["diff-policy",old.clone(),new.clone(),"--log",log.clone()]
+    let out = cli_fixture(args,"",root)?
+    if !successful(out) || !out.stdout.starts_with("line 2: deny -> allow\nline 3: deny -> escalate\nline 4: escalate -> deny\nline 5: escalate -> allow\nline 6: allow -> deny\nline 7: allow -> escalate\ntotal=8 changed=6 unchanged=2 invalid=0 ") { return false }
+    args.push("--json")
+    let json = cli_fixture(args,"",root)?
+    let d = std.json.decode<PolicyDiff>(json.stdout) ?? { return false }
+    if !successful(json) || d.total != 8 || d.changed != 6 || d.unchanged != 2 || d.invalid != 0 ||
+        d.flips.len() != 6 || d.flips[1].line != 3 || d.flips[1].old != "deny" || d.flips[1].new != "escalate" ||
+        json.stdout.contains("hidden") || json.stdout.contains(".ssh") { return false }
+    std.sys.write_text(log,"bad\n")?
+    let bad = cli_fixture(args,"",root)?
+    bad.status == (std.sys.Exit.Code { code: 2 }) && bad.stdout.contains("\"invalid\":1")
+}
+
+fn codex_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let file = "$root/codex.toml"
+    let audit = "$root/codex.jsonl"
+    std.sys.write_text(file,"[[escalate]]\nname='review'\nmatch_commands=['publish']\n")?
+    let args: Vec<str> = ["hook","--provider","codex","--policy",file.clone(),"--audit",audit.clone()]
+    let allow = cli_fixture(args,r#"{"hook_event_name":"PreToolUse","turn_id":"turn","tool_use_id":"call","tool_name":"Bash","tool_input":{"command":"git status"}}"#,root)?
+    if !successful(allow) || allow.stdout != expected_wire("codex","","no denial matched") { return false }
+    let ask = cli_fixture(args,r#"{"tool_name":"exec_command","tool_input":{"cmd":"publish"}}"#,root)?
+    if !successful(ask) || ask.stdout != "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"escalate - host review required\"}}\n" { return false }
+    let blocked_call = cli_fixture(args,r#"{"tool_name":"shell","tool_input":{"command":["cat",".ssh/id_rsa.pub"]}}"#,root)?
+    if !successful(blocked_call) || !blocked_call.stdout.contains("\"permissionDecision\":\"deny\"") || !blocked_call.stdout.contains("secret - Argument 2") { return false }
+    let bad = cli_fixture(args,r#"{"tool_name":"Bash","tool_input":{"command":"ls","cmd":"pwd"}}"#,root)?
+    let records = std.sys.Fs.read_text(audit) ?? { return false }
+    successful(bad) && bad.stdout.contains("event - invalid") && records.contains("\"action\":\"allow\"") &&
+        records.contains("\"action\":\"escalate\",\"rule\":\"review\"") && records.contains("\"action\":\"deny\"") &&
+        !records.contains("id_rsa") && !records.contains("publish")
+}
+
+test "Codex native shell aliases and hook telemetry use fixed labels" {
+    assert telemetry_command(["hook","--provider","codex"]) == "hook-codex"
+    for name in ["local_shell","command","shell_command","exec_command"] {
+        let raw = "{\"tool_name\":\"$name\",\"tool_input\":{\"command\":\"git status\"}}"
+        assert normalize(raw,"codex")?.command == "git status"
+    }
+    assert (try normalize(r#"{"tool_name":"local_shell","command":"pwd"}"#,"claude")).is_err()
+}

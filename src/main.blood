@@ -9,6 +9,7 @@ struct Options {
     // Positions in the full argv including the executable. Zero means absent.
     inspection: Inspection = Inspection {},
     state: str = "", off_when_unregistered: bool = false, project_env: str = "", ignore_off: Vec<str> = [],
+    new_policy: str = "",
     mode: str, provider: str = "auto", policy: str = "", policy_dirs: Vec<str> = [], cmd: str = "", file: str = "",
     cwd: str = ".", tool: str = "", escalate_cmd: str = "", escalate_args: Vec<str> = [],
     audit_log: str = "", audit: str = "", log: str = "", json: bool = false, stream: bool = false,
@@ -27,7 +28,14 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
     let o = Options { mode: a[0].clone() }
     let i: u64 = 1
     if o.mode == "torture-check" && a.len() == 2 && a[1] == "--all" { return o }
-    if !one(o.mode, ["check","hook","dispatch","explain","replay","test-policy"]) { fail Invalid {} }
+    if o.mode == "test" { o.mode = "test-policy" }
+    if o.mode == "diff-policy" {
+        if a.len() < 3 || a[1].starts_with("-") || a[2].starts_with("-") || a[1].trim() == "" || a[2].trim() == "" { fail Invalid {} }
+        o.policy = a[1].clone()
+        o.new_policy = a[2].clone()
+        i = 3
+    }
+    if !one(o.mode, ["check","hook","dispatch","explain","replay","diff-policy","test-policy"]) { fail Invalid {} }
     if o.mode == "test-policy" && i < a.len() && !a[i].starts_with("-") {
         if a[i].trim() == "" { fail Invalid {} }
         o.policy = a[i].clone()
@@ -68,7 +76,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
                 o.ignore_off.push(v.clone())
             } else { fail Invalid {} }
         }
-        else if k == "--policy-dir" { o.policy_dirs.push(v.clone()) }
+        else if k == "--policy-dir" && o.mode != "diff-policy" { o.policy_dirs.push(v.clone()) }
         else if k == "--escalate-cmd" && o.mode == "dispatch" { o.escalate_cmd = v.clone() }
         else if k == "--cwd" && o.mode == "explain" { o.cwd = v.clone() }
         else if k == "--tool" && o.mode == "explain" { o.tool = v.clone() }
@@ -76,12 +84,12 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
         else if k == "--file" && o.mode == "explain" { o.file = v.clone(); o.inspection.file_at = i }
         else if k == "--audit-log" && one(o.mode, ["hook","dispatch"]) { o.audit_log = v.clone() }
         else if k == "--audit" && one(o.mode, ["check","hook","dispatch"]) { o.audit = v.clone() }
-        else if k == "--log" && o.mode == "replay" { o.log = v.clone() }
+        else if k == "--log" && one(o.mode,["replay","diff-policy"]) { o.log = v.clone() }
         else { fail Invalid {} }
     }
     if one(o.mode,["hook","dispatch"]) && !dispatch_provider(o.provider) { fail Invalid {} }
     if o.state == "" && (o.off_when_unregistered || o.project_env != "" || !o.ignore_off.is_empty()) { fail Invalid {} }
-    if o.mode == "replay" && o.log == "" { fail Invalid {} }
+    if one(o.mode,["replay","diff-policy"]) && o.log == "" { fail Invalid {} }
     if one(o.mode, ["replay","test-policy"]) && o.policy == "" && o.policy_dirs.is_empty() && o.state == "" { fail Invalid {} }
     if o.mode == "explain" && o.cmd == "" && o.file == "" { fail Invalid {} }
     o
@@ -164,7 +172,7 @@ struct AuditLine {
 // One append syscall per decision. Never serialize arguments, input objects,
 // file contents or child output. A failed or short write cannot alter a verdict.
 fn log_block(path: str, e: ToolEvent, v: Verdict) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
-    if path == "" || !one(v.action,["deny","defer"]) { return }
+    if path == "" || !one(v.action,["deny","defer","escalate"]) { return }
     if !(bsafe.fence.check_path(fence(),path) is .Allow) { return }
     let target = e.file_path.clone()
     if e.command != "" {
@@ -199,6 +207,15 @@ fn deliver(o: Options, e: ToolEvent, v: Verdict, provider: str) -> u8 needs { st
     emit(v,provider,o.mode)
 }
 
+// PreToolUse has no supported ask decision. Keep escalation visible in
+// receipts and block the call on the wire. Only dispatch can run a child.
+fn hook_verdict(o: Options, e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+    if o.mode != "hook" || o.provider != "codex" { return evaluate(e,p) }
+    let v = route(e,p)
+    if !v.escalate { return v }
+    Verdict { action: "escalate", rule: v.escalate_rule.clone(), deny_code: "escalate", reason: "host review required" }
+}
+
 fn hook(o: Options, p: Policy, bytes: std.bytes.Bytes) -> u8 needs { std.sys.Process, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let e = ToolEvent {}
     let v = try {
@@ -208,13 +225,13 @@ fn hook(o: Options, p: Policy, bytes: std.bytes.Bytes) -> u8 needs { std.sys.Pro
         if o.state != "" {
             let scoped = scoped_policy(o,e.cwd) ?? { return deliver(o,e,deny("policy","missing or invalid policy"),e.provider) }
             scoped.image = inspection_image(e.command)
-            evaluate(e,scoped)
+            hook_verdict(o,e,scoped)
         } else if o.stream { evaluate(e,p) } else {
             if inspection_image(e.command) is .Some(image) {
                 let local = p.clone()
                 local.image = .Some(image)
-                evaluate(e,local)
-            } else { evaluate(e,p) }
+                hook_verdict(o,e,local)
+            } else { hook_verdict(o,e,p) }
         }
     } catch { Invalid { reason } => deny("event",if o.mode != "check" { "invalid or oversized input" } else if reason == "" { "invalid event" } else { reason.clone() }) }
     deliver(o,e,v,if e.provider == "auto" { o.provider.clone() } else { e.provider.clone() })
@@ -259,6 +276,15 @@ fn tally(mut n: Counts, v: Verdict, expected: str) {
     if expected != "" && routed_action(v) != expected { n.regressions += 1 }
 }
 
+@derive(std.Json)
+struct Flip { line: u64, old: str, new: str }
+
+@derive(std.Json)
+struct PolicyDiff {
+    total: u64 = 0, changed: u64 = 0, unchanged: u64 = 0, invalid: u64 = 0,
+    elapsed_ns: u64 = 0, flips: Vec<Flip> = [],
+}
+
 fn replay_record(line: str, provider: str, p: Policy, mut n: Counts) needs { std.sys.Fs, std.sys.Env } {
     let e = normalize(line,provider) ?? {
         n.invalid += 1
@@ -268,16 +294,45 @@ fn replay_record(line: str, provider: str, p: Policy, mut n: Counts) needs { std
     tally(mut n,evaluate(e,p),e.expected)
 }
 
-fn replay_lines(log: str, provider: str, p: Policy, mut n: Counts) needs { std.sys.Fs, std.sys.Env } {
-    // Borrow one record at a time from the validated log.
+fn diff_record(line: str, number: u64, p: Policy, next: Policy, mut diff: PolicyDiff) needs { std.sys.Fs, std.sys.Env } {
+    diff.total += 1
+    let e = normalize(line,"auto") ?? { diff.invalid += 1; return }
+    let old = routed_action(route(e,p))
+    let new = routed_action(route(e,next))
+    if old == new { diff.unchanged += 1; return }
+    diff.flips.push(Flip { line: number, old, new })
+    diff.changed += 1
+}
+
+fn replay_lines(log: str, provider: str, p: Policy, mut n: Counts, comparison: Option<Policy>, mut diff: PolicyDiff) needs { std.sys.Fs, std.sys.Env } {
+    // Normalize once and preserve physical line numbers across blank records.
     let at: u64 = 0
+    let number: u64 = 0
     while at < log.len() {
+        number += 1
         let start = at
         let end = std.bytes.next_line(log, mut at)
         let line: view str = log[start..end]
         if std.text.trim_view(line).is_empty() { continue }
-        replay_record(line,provider,p,mut n)
+        if comparison is .Some(next) { diff_record(line.to_owned(),number,p,next,mut diff) }
+        else { replay_record(line,provider,p,mut n) }
     }
+}
+
+fn diff_policy(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let start = std.perf.now_ns()
+    let next = load_policy(o.new_policy) ?? { return emit(deny("policy","missing or invalid policy"),"auto",o.mode) }
+    next.image = o.image
+    let n = Counts {}
+    let diff = PolicyDiff {}
+    replay_lines(std.sys.Fs.read_text(o.log)?,o.provider,p,mut n,.Some(move next),mut diff)
+    diff.elapsed_ns = std.perf.now_ns() - start
+    if o.json { std.sys.Stdio.write_out("${std.json.encode(diff)}\n")? }
+    else {
+        for f in diff.flips { std.sys.Stdio.write_out("line ${f.line}: ${f.old} -> ${f.new}\n")? }
+        std.sys.Stdio.write_out("total=${diff.total} changed=${diff.changed} unchanged=${diff.unchanged} invalid=${diff.invalid} elapsed_ns=${diff.elapsed_ns}\n")?
+    }
+    if diff.invalid > 0 || diff.total == 0 { 2 } else { 0 }
 }
 
 @derive(std.Json)
@@ -311,7 +366,8 @@ fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
         }
     } else {
         let log = std.sys.Fs.read_text(o.log)?
-        replay_lines(log, o.provider, p, mut n)
+        let diff = PolicyDiff {}
+        replay_lines(log, o.provider, p, mut n,.None,mut diff)
     }
     n.elapsed_ns = std.perf.now_ns() - start
     let report = if o.json { std.json.encode(n).replace("\"defer_count\"","\"defer\"") }
@@ -335,7 +391,7 @@ fn dispatch_response(o: Options, e: ToolEvent, v: Verdict) -> u8 needs { std.os.
 }
 
 fn dispatch_env() -> Vec<str> needs { std.sys.Env } fails { Invalid } {
-    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.2.5"]
+    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.3.0"]
     for entry in std.sys.Env.vars_bytes() {
         let key = entry.key.to_str() ?? { fail Invalid {} }
         if one(key,["BGUARD_DISPATCHED","BGUARD_VERSION","BLOOD_PROFILE_STATS_FD","BLOOD_PROFILE_ALLOC_SITES","BLOOD_PROFILE_STATS_PPID"]) { continue }
@@ -428,20 +484,21 @@ fn run(o: Options) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, st
         std.sys.Stdio.write_out("$line\n")?
         return if v.action == "allow" { 0 } else { 2 }
     }
+    if o.mode == "diff-policy" { return diff_policy(o,p)? }
     batch(o,p)?
 }
 
 fn is_help_request(a: Vec<str>) -> bool {
     if a.len() == 1 && (a[0] == "--help" || a[0] == "-h") { return true }
     if a.len() == 2 && (a[0] == "--help" || a[0] == "-h") {
-        return one(a[1], ["check","hook","dispatch","explain","replay","test-policy","torture-check"])
+        return one(a[1], ["check","hook","dispatch","explain","replay","diff-policy","test-policy","test","torture-check"])
     }
-    a.len() == 2 && one(a[0], ["check","hook","dispatch","explain","replay","test-policy","torture-check"])
+    a.len() == 2 && one(a[0], ["check","hook","dispatch","explain","replay","diff-policy","test-policy","test","torture-check"])
         && (a[1] == "--help" || a[1] == "-h")
 }
 
 fn usage_text() -> str {
-    r#"Use this instead of running a command to test whether policy allows it (bguard 3.2.5).
+    r#"Use this instead of running a command to test whether policy allows it (bguard 3.3.0).
   bguard explain --cmd 'git status' --json
   printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard check --provider claude --json
   bguard test-policy example.toml --json
@@ -452,12 +509,18 @@ bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.j
 bguard dispatch --provider NAME [--audit-log PATH] [--policy FILE] [--policy-dir DIR] [--escalate-cmd PATH] [--escalate-arg ARG ...] [--audit LOG.jsonl]
 bguard explain [--cwd DIR] [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]
 bguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]
+bguard diff-policy OLD NEW --log EVENTS.jsonl [--json]
 bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--json]
+bguard test FILE [--json] (alias for test-policy)
 bguard torture-check --all
 bguard --version
 --policy-dir DIR is repeatable. Directories load in order after the policy file.
---audit-log PATH appends denies and deferrals only, best effort.
+--audit-log PATH appends denies, deferrals and Codex hook escalations, best effort.
 Hook and dispatch providers: claude codex antigravity muse droid opencode generic
+Codex PreToolUse: pipe a Bash tool_input.command to bguard hook --provider codex.
+Escalations block the direct call with an escalate reason. Use dispatch for forwarding.
+Diff-policy prints changed line numbers and routed decisions plus counts.
+Use original JSONL events, since redacted audit receipts omit commands.
 Check and replay also support auto, cursor and mcp.
 Hook, dispatch, explain and test-policy accept --repo-state-dir DIR,
 --project-env NAME and repeatable --ignore-off-if-env NAME=VALUE.
@@ -490,6 +553,7 @@ fn known_flags(mode: str) -> Vec<str> {
         "dispatch" => "--provider --policy --policy-dir --audit --audit-log --escalate-cmd --escalate-arg --off-when-unregistered",
         "explain" => "--cwd --tool --cmd --file --policy --policy-dir --json --off-when-unregistered",
         "replay" => "--policy --policy-dir --log --provider --json",
+        "diff-policy" => "--log --json",
         "test-policy" => "--policy --policy-dir --json",
         _ => "--all",
     }
@@ -513,11 +577,15 @@ fn flag_name(word: str) -> str {
 // Say what options() refused. Name flags, never their values.
 fn usage_reason(a: Vec<str>) -> str {
     if a.is_empty() { return "missing command" }
-    let mode = a[0]
-    if !one(mode, ["check","hook","dispatch","explain","replay","test-policy","torture-check"]) { return "unknown command${flag_name(mode)}" }
+    let mode = if a[0] == "test" { "test-policy" } else { a[0].clone() }
+    if !one(mode, ["check","hook","dispatch","explain","replay","diff-policy","test-policy","test","torture-check"]) { return "unknown command${flag_name(mode)}" }
     let flags = known_flags(mode)
     let seen = Set.new<str>()
     let i: u64 = 1
+    if mode == "diff-policy" {
+        if a.len() < 3 || a[1].starts_with("-") || a[2].starts_with("-") || a[1].trim() == "" || a[2].trim() == "" { return "diff-policy needs OLD NEW" }
+        i = 3
+    }
     if mode == "test-policy" && i < a.len() && a[i].trim() != "" && !a[i].starts_with("-") { seen.insert("--policy"); i += 1 }
     while i < a.len() {
         let k = option_key(mode,a[i])
@@ -546,7 +614,7 @@ fn usage_reason(a: Vec<str>) -> str {
     if !seen.contains("--repo-state-dir") {
         for k in ["--off-when-unregistered","--project-env","--ignore-off-if-env"] { if seen.contains(k) { return "$k needs --repo-state-dir" } }
     }
-    if mode == "replay" && !seen.contains("--log") { return "missing flag --log" }
+    if one(mode,["replay","diff-policy"]) && !seen.contains("--log") { return "missing flag --log" }
     if mode == "explain" && !seen.contains("--cmd") && !seen.contains("--file") { return "missing flag --cmd or --file" }
     if one(mode,["replay","test-policy"]) { return "missing flag --policy or --policy-dir" }
     "invalid arguments"
@@ -598,11 +666,17 @@ priv fn telemetry_command(args: Vec<str>) -> str {
         "--help" | "-h" => "help",
         "--version" | "-V" => "version",
         "check" => "check",
-        "hook" => "hook",
+        "hook" => {
+            for i in 1..args.len() {
+                if args[i] == "--provider" && i + 1 < args.len() && args[i+1] == "codex" { return "hook-codex" }
+            }
+            "hook"
+        },
         "dispatch" => "dispatch",
         "explain" => "explain",
         "replay" => "replay",
-        "test-policy" => "test-policy",
+        "diff-policy" => "diff-policy",
+        "test-policy" | "test" => "test-policy",
         "torture-check" => "torture-check",
         _ => "",
     }
@@ -613,7 +687,7 @@ priv fn run_counted(a: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 {
     provide { CountStdout(total) } {
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 3.2.5\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 3.3.0\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {
@@ -632,7 +706,7 @@ priv fn run_counted(a: Vec<str>, total: std.sync.Atomic<u64>) -> u8
             }
             return emit(deny("usage",usage_reason(a)),"auto","check")
         }
-        if o.stream || one(o.mode,["test-policy","replay"]) { o.image = running_image() }
+        if o.stream || one(o.mode,["test-policy","replay","diff-policy"]) { o.image = running_image() }
         if o.mode == "explain" { o.image = inspection_image(o.cmd) }
         run(o) ?? { emit(deny("io","operation failed"),o.provider,o.mode) }
     }
@@ -653,7 +727,8 @@ test "replay counts blank, CRLF, invalid and final unterminated records" {
     provide { std.sys.Host } {
         let n = Counts {}
         let event = r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#
-        replay_lines(" \r\n$event\r\nbad\n$event", "claude", Policy {}, mut n)
+        let diff = PolicyDiff {}
+        replay_lines(" \r\n$event\r\nbad\n$event", "claude", Policy {}, mut n,.None,mut diff)
         assert n.total == 3 && n.invalid == 1 && n.allow == 2 && n.deny == 1
     }
 }
