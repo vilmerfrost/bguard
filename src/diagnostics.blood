@@ -11,7 +11,7 @@ pub struct PolicyLayer {
 
 fn classify_rule_cause(r: Rule, e: ToolEvent) -> str {
     if r.cause != "" { return r.cause.clone() }
-    if !r.flag_names.is_empty() { return "flag_limit" }
+    if !r.flag_names.is_empty() || !r.flags.is_empty() { return "flag_limit" }
     if r.stdout_redirected_to_file == .Some(true) || r.stderr_redirected_to_file == .Some(true) {
         return "redirect_write"
     }
@@ -104,12 +104,15 @@ fn suggest_replacement(cause: str, v: Verdict, e: ToolEvent) -> str {
 }
 
 fn safe_inline_arg(s: str) -> bool {
-    if s == "" || s.len() > 120 { return false }
+    if s == "" || s.len() > 120 || bsafe.redact.redact(s) != s { return false }
     for i in 0..s.len() {
         let b = s.byte(i)
         if b < 32 || b >= 127 || b == 39 { return false }
     }
-    for token in [".env", ".ssh", ".aws", ".netrc", ".npmrc", ".pypirc", ".pfx", ".p12", ".pem", ".key", "credentials", "secret", "token"] {
+    for part in s.split(" ") {
+        if part != "" && !(bsafe.fence.check_path(fence(),operand(part)) is .Allow) { return false }
+    }
+    for token in ["password","passwd","api_key","api-key","authorization","bearer",".env", ".ssh", ".aws", ".netrc", ".npmrc", ".pypirc", ".pfx", ".p12", ".pem", ".key", "credentials", "secret", "token"] {
         if lower_ascii(s).contains(token) { return false }
     }
     true
@@ -119,6 +122,9 @@ fn policy_flag_fragment(o: Options, include_paths: bool) -> str {
     let out = ""
     if !include_paths { return out }
     if o.policy != "" && safe_inline_arg(o.policy) { out.push(" --policy '${o.policy}'") }
+    for f in o.always_policy_files {
+        if safe_inline_arg(f) { out.push(" --always-policy-file '$f'") }
+    }
     for d in o.always_policy_dirs {
         if safe_inline_arg(d) { out.push(" --always-policy-dir '$d'") }
     }
@@ -131,7 +137,7 @@ fn policy_flag_fragment(o: Options, include_paths: bool) -> str {
 }
 
 fn build_explain_cmd(o: Options, v: Verdict, e: ToolEvent, redact_payload: bool) -> str {
-    let redact = redact_payload || one(v.deny_code, ["secret", "policy", "event", "usage", "audit", "cwd", "escalate"])
+    let redact = redact_payload || v.cause == "flag_limit" || one(v.deny_code, ["secret", "policy", "event", "usage", "audit", "cwd", "escalate"])
     let flags = policy_flag_fragment(o, !one(v.deny_code, ["policy", "usage"]))
     if e.command != "" {
         let payload = if !redact && safe_inline_arg(e.command) { e.command.clone() } else { "<command>" }
@@ -185,10 +191,26 @@ fn format_stderr_denial(v: Verdict) -> str {
     out
 }
 
+fn layer_fields(p: Policy) -> str {
+    let count: u64 = 0
+    for layer in p.layers { if layer.scope == "always" && layer.status == "loaded" { count += 1 } }
+    "\"always_policy_loaded\":${p.always_loaded},\"always_policy_count\":$count,\"policy_layers\":${std.json.encode(p.layers)}"
+}
+
+fn with_metadata(line: str, v: Verdict, fields: str) -> str {
+    let out = line[..line.len()-1].clone()
+    if line != "{}" { out.push(",") }
+    out.push(fields)
+    if v.escalate || v.action == "ask" || v.action == "warn" || v.action == "escalate" {
+        out.push(",\"escalation\":{\"action\":${std.json.encode(routed_action(v))},\"rule_id\":${std.json.encode(routed_rule(v))},\"requires_review\":${v.action != "warn" || v.escalate}}")
+    }
+    out.push("}")
+    out
+}
+
 fn format_explain_json(v: Verdict, p: Policy) -> str {
-    let encoded = std.json.encode(v)
-    let layers = std.json.encode(p.layers)
-    "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},\"scope\":\"${p.scope}\",${encoded[1..encoded.len() - 1]},\"always_policy_loaded\":${p.always_loaded},\"policy_layers\":$layers}"
+    let body = with_metadata(std.json.encode(v),v,layer_fields(p))
+    "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},\"scope\":\"${p.scope}\",${body[1..]}"
 }
 
 fn format_explain_text(v: Verdict, p: Policy) -> str {
@@ -220,13 +242,15 @@ fn format_explain_text(v: Verdict, p: Policy) -> str {
 
 fn usage_for(mode: str, sub: str) -> str {
     if mode == "policy" || (mode == "policy-lint") {
-        return r#"bguard policy lint — statically check policy files for shadowing, untested rules, cross-flag leaks and wildcard traps (bguard 3.4.0).
+        return r#"bguard policy lint — statically check policy files for shadowing, untested rules, cross-flag leaks and wildcard traps (bguard 3.5.0).
 
 Usage:
-  bguard policy lint [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--json]
+  bguard policy lint [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR] [--json]
 
+Validate flag_denied_values, flag_allowed_globs, flag_min_int, flag_max_int,
+flag_required, flag_forms aliases and match_raw_regex before evaluation.
 Checks:
-  rule_shadowed      Earlier allow/deny/defer rule completely shadows a later rule
+  rule_shadowed      Earlier rule completely shadows a later rule
   untested_rule      Rule has zero [[tests]] cases covering it
   cross_flag_leak    unless_args_any or broad interior-wildcard globs spanning unrelated flags
   wildcard_boundary  match_write_targets / match_path_globs using "**" without "/**"
@@ -239,46 +263,47 @@ Examples:
 "#
     }
     match mode {
-        "hook" => r#"bguard hook — run PreToolUse firewall directly for a host provider (bguard 3.4.0).
+        "hook" => r#"bguard hook — run PreToolUse firewall directly for a host provider (bguard 3.5.0).
 
 Usage:
-  bguard hook --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR]
+  bguard hook --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR]
               [--repo-state-dir DIR] [--project-env NAME] [--ignore-off-if-env NAME=VALUE]
               [--audit LOG.jsonl] [--audit-log PATH] [--json]
 
 Providers: claude codex antigravity muse droid opencode generic
---policy-dir, --always-policy-dir and --ignore-off-if-env are repeatable.
+--policy-dir, --always-policy-file, --always-policy-dir and --ignore-off-if-env are repeatable.
 Returns exit 0 with native wire decision ({} on allow, hookSpecificOutput on Claude/Codex deny).
 
 Examples:
   printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard hook --provider claude --policy example.toml
   printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard hook --provider codex --always-policy-dir always.d
 "#,
-        "dispatch" => r#"bguard dispatch — run PreToolUse firewall and forward matched [[escalate]] events to a child hook (bguard 3.4.0).
+        "dispatch" => r#"bguard dispatch — run PreToolUse firewall and forward matched escalation rules to a child hook (bguard 3.5.0).
 
 Usage:
-  bguard dispatch --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR]
+  bguard dispatch --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR]
                   [--repo-state-dir DIR] [--off-when-unregistered] [--project-env NAME]
                   [--ignore-off-if-env NAME=VALUE] [--escalate-cmd PATH] [--escalate-arg ARG ...]
                   [--audit LOG.jsonl] [--audit-log PATH]
 
 Providers: claude codex antigravity muse droid opencode generic
---policy-dir, --always-policy-dir, --ignore-off-if-env and --escalate-arg are repeatable.
+--policy-dir, --always-policy-file, --always-policy-dir, --ignore-off-if-env and --escalate-arg are repeatable.
 --always-policy-dir stays enforced even when --off-when-unregistered or status: off skips --policy-dir.
 
 Examples:
   bguard dispatch --provider claude --repo-state-dir /etc/bguard/repos --always-policy-dir /etc/bguard/always.d
   bguard dispatch --provider codex --policy example.toml --escalate-cmd /usr/local/bin/review-hook
 "#,
-        "explain" => r#"bguard explain — inspect how firewall and policy judge a command or file without executing it (bguard 3.4.0).
+        "why" | "explain" => r#"bguard explain — inspect how firewall and policy judge a command or file without executing it (bguard 3.5.0).
 
 Usage:
   bguard explain [--cwd DIR] [--tool NAME] [--cmd CMD | --cmd=CMD] [--file PATH | --file=PATH]
-                 [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR]
+                 [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR]
                  [--repo-state-dir DIR] [--off-when-unregistered] [--project-env NAME]
                  [--ignore-off-if-env NAME=VALUE] [--exit-code] [--json]
 
-Exit 0 on allow, 2 on deny/defer or invalid arguments/policy.
+Exit 0 on allow or warn, 2 on deny, defer, ask, rule escalation or invalid input.
+Use why as an alias. Repeat --always-policy-file to load mandatory policy first.
 --exit-code explicitly confirms preflight exit-code mode (0 allow, 2 blocked) without execution.
 Reports scope (scope_on, scope_off, scope_unregistered, scope_unresolved), policy layers,
 rule_id, policy_file, policy_line, cause, replacement and explain_cmd.
@@ -287,10 +312,10 @@ Examples:
   bguard explain --cmd 'git status' --json
   bguard explain --exit-code --policy example.toml --cmd 'btest run --engine auto --jobs 7' --json
 "#,
-        "test-policy" | "test" => r#"bguard test-policy — run inline [[tests]] fixtures against loaded policies (bguard 3.4.0).
+        "test-policy" | "test" => r#"bguard test-policy — run inline [[tests]] fixtures against loaded policies (bguard 3.5.0).
 
 Usage:
-  bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR]
+  bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR]
                      [--repo-state-dir DIR] [--project-env NAME] [--ignore-off-if-env NAME=VALUE]
                      [--filter PATTERN] [--rule ID] [--only-failures] [--flag-order] [--json]
   bguard test FILE [FLAGS...]   (alias for test-policy)
@@ -307,29 +332,31 @@ Examples:
   bguard test-policy example.toml --json
   bguard test-policy example.toml --rule btest-jobs-cap --flag-order --only-failures
 "#,
-        "check" => r#"bguard check — evaluate one JSON event (or JSONL stream) from stdin with diagnostic JSON (bguard 3.4.0).
+        "check" => r#"bguard check — evaluate one JSON event (or JSONL stream) from stdin with diagnostic JSON (bguard 3.5.0).
 
 Usage:
-  bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]
+  bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--audit LOG.jsonl] [--stream] [--json]
 
 Providers: auto claude codex antigravity muse droid opencode generic cursor mcp
-Check reads stdin only. Exit 0 on allow, 2 on block or invalid input/usage.
+Check reads stdin only. Exit 0 on allow or warn, 2 on block or invalid input.
+Repeat --always-policy-file to load mandatory rules before optional policy.
+--json includes always_policy_loaded, always_policy_count and policy_layers.
 
 Examples:
   printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard check --provider claude --json
   bguard check --stream --policy example.toml < events.jsonl
 "#,
-        "replay" => r#"bguard replay — evaluate a JSONL event log against policy (bguard 3.4.0).
+        "replay" => r#"bguard replay — evaluate a JSONL event log against policy (bguard 3.5.0).
 
 Usage:
-  bguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]
+  bguard replay [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] --log LOG [--provider NAME] [--json]
 
 Exit 0 on zero regressions, 1 on regressions, 2 on invalid input or missing policy/log.
 
 Examples:
   bguard replay --policy example.toml --log events.jsonl --json
 "#,
-        "diff-policy" => r#"bguard diff-policy — compare routed decisions between OLD and NEW policies on an event log (bguard 3.4.0).
+        "diff-policy" => r#"bguard diff-policy — compare routed decisions between OLD and NEW policies on an event log (bguard 3.5.0).
 
 Usage:
   bguard diff-policy OLD NEW --log EVENTS.jsonl [--json]
@@ -339,7 +366,7 @@ Exit 0 on clean comparison, 2 on invalid or empty input.
 Examples:
   bguard diff-policy old.toml new.toml --log events.jsonl --json
 "#,
-        "torture-check" => r#"bguard torture-check — run the built-in adversarial regression and security suite (bguard 3.4.0).
+        "torture-check" => r#"bguard torture-check — run the built-in adversarial regression and security suite (bguard 3.5.0).
 
 Usage:
   bguard torture-check --all
@@ -349,24 +376,30 @@ Exit 0 when every check passes, 1 on failure.
 Examples:
   bguard torture-check --all
 "#,
-        _ => r#"Use this instead of running a command to test whether policy allows it (bguard 3.4.0).
+        _ => r#"Use this instead of running a command to test whether policy allows it (bguard 3.5.0).
   bguard explain --cmd 'git status' --json
   bguard policy lint example.toml
   bguard test-policy example.toml --json
 
 Subcommands (run `bguard <command> --help` for full flags and examples):
-  bguard hook --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--repo-state-dir DIR] [--audit-log PATH]
-  bguard dispatch --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--repo-state-dir DIR] [--off-when-unregistered] [--escalate-cmd PATH]
-  bguard explain [--cwd DIR] [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--exit-code] [--json]
-  bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]
-  bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--filter PAT] [--rule ID] [--only-failures] [--flag-order] [--json]
+  bguard hook --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR] [--repo-state-dir DIR] [--audit-log PATH]
+  bguard dispatch --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR] [--repo-state-dir DIR] [--off-when-unregistered] [--escalate-cmd PATH]
+  bguard explain [--cwd DIR] [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR] [--exit-code] [--json]
+  bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--audit LOG.jsonl] [--stream] [--json]
+  bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR] [--filter PAT] [--rule ID] [--only-failures] [--flag-order] [--json]
+  bguard why --cmd CMD [--json]  (alias for explain)
   bguard test FILE [--json]  (alias for test-policy)
-  bguard policy lint [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--json]
-  bguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]
+  bguard policy lint [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-file FILE] [--always-policy-dir DIR] [--json]
+  bguard replay [--policy FILE] [--policy-dir DIR] [--always-policy-file FILE] --log LOG [--provider NAME] [--json]
   bguard diff-policy OLD NEW --log EVENTS.jsonl [--json]
   bguard torture-check --all
   bguard --version
 
+Repeat --always-policy-file to load mandatory files first, even with repo scope off.
+Rules support allow, warn, ask, escalate, defer and deny. Ask requires host review.
+Use flag_denied_values, flag_allowed_globs, flag_min_int, flag_max_int and flag_required
+with flag_forms aliases. Stream selectors include stdout_to_pipe, stderr_redirected_to_file
+and ignore_dev_null. JSON diagnostics include always_policy_loaded and policy_layers.
 Group A blocks secret access, forced/deleting pushes, gh credential operations, admin merges and catastrophic filesystem commands.
 Exit 0 allow/pass, 1 mismatches/lint findings/failed torture check, 2 blocked check/explain, invalid input or usage.
 Hook and dispatch return 0 for a delivered decision, including denial.

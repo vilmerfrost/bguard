@@ -102,7 +102,7 @@ fn escalation_matches(r: Escalation, e: ToolEvent, commands: Vec<Command>, dest:
 fn route(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let dest = Destinations {}
     let v = evaluate_with_targets(e,p,mut dest)
-    if v.action == "allow" {
+    if permits(v) {
         for r in p.escalations {
             let hit = escalation_matches(r,e,v.commands,dest) ?? { return deny("predicate","cannot inspect escalation condition") }
             if hit {

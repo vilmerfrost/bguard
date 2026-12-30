@@ -231,7 +231,7 @@ fn input_cases() -> bool
         if !json.contains(reasons[i]) || json.contains("hidden-value") { return false }
     }
     let ok = captured(args,r#"{"command":"ls","cmd":"ls"}"#,0)?
-    ok == "{}\n"
+    ok.contains("\"always_policy_loaded\":false") && captured(["check"],r#"{"command":"ls","cmd":"ls"}"#,0)? == "{}\n"
 }
 
 test "policy validation diagnostics omit values and preserve native wire errors" {

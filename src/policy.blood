@@ -1,6 +1,10 @@
 namespace bguard
 
 pub struct Rule {
+    features: u64 = 0,
+    flags: Vec<FlagSpec> = [],
+    flag_required: Vec<str> = [],
+    raw_regex: Option<regex.Matcher> = .None,
     match_cmds: Vec<str> = [],
     match_cmd_globs: Vec<str> = [],
     match_args_any: Vec<str> = [],
@@ -48,6 +52,7 @@ pub struct Policy {
     layers: Vec<PolicyLayer> = [],
     escalations: Vec<Escalation> = [],
     rules: Vec<Rule> = [],
+    index: RuleIndex = RuleIndex {},
     cases: Vec<ToolEvent> = [],
 }
 
@@ -378,7 +383,7 @@ fn triggered(r: Rule, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } fails 
 // are resolved once for all rules.
 fn matches(policy: bsafe.fence.CompiledFence, r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, dest: Destinations) -> bool needs { std.sys.Fs, std.sys.Env } {
     if !r.tools.is_empty() && !r.tools.contains(e.tool_name) { return false }
-    if r.cmd != "" && (c.argv.is_empty() || r.cmd != base_name(c.argv[0])) {
+    if r.cmd != "" && (c.argv.is_empty() || !binary_equals(c.argv[0],r.cmd)) {
         if r.action == "allow" || !c.wrappers.contains(r.cmd) { return false }
     }
     if r.exec != "" && !exec_matches(r.exec,base,c,policy) { return false }
@@ -388,7 +393,7 @@ fn matches(policy: bsafe.fence.CompiledFence, r: Rule, e: ToolEvent, base: str, 
         let found = for i in 1..c.argv.len() { if c.argv[i] == r.arg { break true } } else { false }
         if !found && (r.action == "allow" || !c.wrapper_args.contains(r.arg)) { return false }
     }
-    if !rich_matches(r,e,base,c,targets,dest.home) { return false }
+    if !rich_matches(r,e,base,c,targets,dest.home,dest.simple_binary) { return false }
     if r.globs.is_empty() { return true }
     for pattern in r.globs {
         if file_matches(pattern,e,dest) || glob_matches(pattern,e.pattern) { return true }
@@ -409,6 +414,7 @@ struct Destinations {
     home: str = "", relative: str = "", resolved: str = "",
     base: str = "", written: Vec<Vec<Target>> = [],
     inspection: Inspection = Inspection {},
+    simple_binary: bool = false,
 }
 
 fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
@@ -431,7 +437,7 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -
         if dest.resolved == e.file_path || dest.resolved == dest.relative { dest.resolved = "" }
     } else if e.pattern != "" && !safe_path(policy,root,e.pattern) { return protected_operand("File or link",e.file_path) }
     if cmds.len() == 1 { dest.inspection = explain_operands(cmds[0],root,p,e) }
-    let watched = for r in p.rules { if !r.match_write_targets.is_empty() { break true } } else { false }
+    let watched = if p.index.count == p.rules.len() { p.index.writes } else { for r in p.rules { if !r.match_write_targets.is_empty() { break true } } else { false } }
     if !watched {
         for r in p.escalations { if !r.match_write_targets.is_empty() { watched = true; break } }
     }
@@ -442,18 +448,52 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -
         dest.written.push(move targets)
     }
     if cmds.is_empty() { dest.written.push(if watched { write_targets(e,root,Command {},file) } else { [] }) }
+    // A compound event can select different binaries. Preserve policy order
+    // across its commands and wrappers with the complete scan.
+    if !p.index.named.is_empty() && cmds.len() == 1 && p.index.count == p.rules.len() && !cmds[0].argv.is_empty() &&
+        cmds[0].wrappers.is_empty() && command_index(cmds[0].argv) == 0 {
+        let w = cmds[0].argv[0]
+        if !w.contains("/") && lower_case_name(w) {
+            dest.simple_binary = true
+            if p.index.named.get_view(w) is .Some(bucket) {
+                return choose_rule(p,e,cmds,dest,bucket.view_of(),true)
+            }
+            return choose_rule(p,e,cmds,dest,Vec.new<u64>().view_of(),true)
+        }
+    }
+    choose_rule(p,e,cmds,dest,Vec.new<u64>().view_of(),false)
+}
+
+fn choose_rule(p: Policy, e: ToolEvent, cmds: Vec<Command>, dest: Destinations, bucket: [u64], indexed: bool) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+    let policy = p.guard
+    let root = dest.base
     let best = Verdict {}
     let selected = false
-    for r in p.rules {
+    let general = p.index.general
+    let a: u64 = 0
+    let b: u64 = 0
+    let total = if indexed { general.len() + bucket.len() } else { p.rules.len() }
+    for n in 0..total {
+        let idx = if !indexed { n } else if b == bucket.len() || (a < general.len() && general[a] < bucket[b]) {
+            a += 1
+            general[a-1]
+        } else {
+            b += 1
+            bucket[b-1]
+        }
+        let r = p.rules[idx]
         let hit = cmds.is_empty() && matches(policy,r,e,root,Command {},dest.written[0],dest)
         for i in 0..cmds.len() { if matches(policy,r,e,root,cmds[i],dest.written[i],dest) { hit = true; break } }
         if hit {
             let active = triggered(r,root) ?? { return deny("predicate","cannot inspect rule condition") }
             if !active { continue }
+            if selected && action_rank(r.action) <= action_rank(best.action) { continue }
             let cause = if r.action == "allow" { "" } else { classify_rule_cause(r, e) }
             let rule_scope = if r.rule_scope != "" { r.rule_scope.clone() } else { "global" }
             let v = Verdict {
                 action: r.action.clone(),
+                escalate: r.action == "escalate",
+                escalate_rule: if r.action == "escalate" { r.id.clone() } else { "" },
                 rule: r.id.clone(),
                 reason: if r.reason != "" { r.reason.clone() } else if r.action == "allow" { "Allowed by policy rule ${r.id}" } else { "Restricted by policy rule ${r.id}. Ask the policy owner for the permitted workflow." },
                 deny_code: r.deny_code.clone(),
@@ -465,7 +505,8 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -
                 replacement: if r.action == "allow" { "" } else { r.replacement.clone() },
             }
             if v.action == "deny" { return v }
-            if !selected || (best.action == "allow" && v.action == "defer") { best = move v; selected = true }
+            best = move v
+            selected = true
         }
     }
     best

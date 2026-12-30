@@ -195,6 +195,7 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     let codex = codex_cases(physical_root) ?? false
     let inspection = inspection_cases(std.path.join(dir.path(),"inspection")) ?? false
     let always_dirs = always_policy_cases(std.path.join(physical_root,"always-policy")) ?? false
+    let mandatory = always_cases_350(physical_root) ?? false
     let v340_diag = v340_diagnostics_and_preflight_cases(physical_root) ?? false
     let v340_lint = v340_lint_and_test_filter_cases(physical_root) ?? false
     std.r#test.TempDir.close(move dir)?
@@ -291,6 +292,19 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     results.push(v340_lint)
     names.push("Gauntlet replay regression pack (0 false denials, all policy & Group A attacks caught)")
     results.push(gauntlet_replay_cases())
+    names.push("typed constraints, required aliases, integer and glob limits")
+    results.push(typed_cases())
+    names.push("warn, ask, escalate, deny and native hook schemas")
+    results.push(action_cases_350())
+    names.push("pipe, descriptor and dev-null stream destinations")
+    results.push(stream_cases_350())
+    names.push("mandatory policy files, precedence, reporting and flag order")
+    results.push(mandatory)
+    names.push("lint and redaction of protected hints")
+    results.push(invalid_cases_350())
+    let latency = hook_p50() ?? std.u64.MAX
+    names.push("P24 50-rule hook evaluation p50=$latency ns (<100000 ns)")
+    results.push(latency < 100000)
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

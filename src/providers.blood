@@ -159,7 +159,7 @@ fn envelope(s: str, move levels: Vec<Map<str,Span>>, index: u64, mut e: ToolEven
     }
     if depth == 0 {
         e.expected = string_value(pick(m, ["expected","expected_action","expected_verdict"])?)?
-        if e.expected != "" && !one(e.expected, ["allow","deny","defer"]) { fail Invalid {} }
+        if e.expected != "" && !one(e.expected, ["allow","deny","defer","warn","ask","escalate"]) { fail Invalid {} }
         let hook_name = string_value(pick(m, ["hook_event_name","hookEventName"])?)?
         if hook_name != "" && !one(hook_name, ["PreToolUse","preToolUse","beforeShellExecution","beforeReadFile","beforeMCPExecution"]) { fail Invalid {} }
         if e.provider == "auto" {

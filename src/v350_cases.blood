@@ -1,0 +1,225 @@
+namespace bguard
+
+fn typed_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = policy_text(r#"[[rules]]
+id = "options"
+action = "deny"
+match_cmds = ["runner"]
+flag_forms = { "--jobs" = ["-j"], "--compact" = ["-c"] }
+flag_min_int = { "--jobs" = -2 }
+flag_max_int = [["--jobs", 4]]
+flag_denied_values = { "--mode" = ["raw", "unsafe"] }
+flag_allowed_globs = [["--output", ["report-?.txt", "logs/*"]]]
+flag_required = ["--jobs", "--compact"]
+[[rules]]
+id = "later"
+action = "deny"
+match_raw_regex = '^runner .*--legacy$'
+"#) ?? { return false }
+    if !picks(p,"options",[
+        "runner -c","runner -j1","runner --compact --jobs=5","runner --jobs -3 -c",
+        "runner -j=bad -c","runner -c -j999999999999999999999999","runner -c --jobs",
+        "runner -c -j2 --mode raw","runner -j1 -c --mode=unsafe","runner -c --jobs=1 --jobs=9",
+        "runner --output=foo -c -j1","runner -c -j1 --output report-aa.txt",
+        "runner -- -c -j2","env runner --mode raw -c -j1","runner -c -j1; runner -j9 -c",
+    ]) { return false }
+    if !picks(p,"default",[
+        "runner -j-2 -c","runner --jobs 4 --compact --mode safe --other raw",
+        "runner --output=logs/abc -c -j=2","runner --compact --jobs 1 --output report-a.txt",
+        "runner -j2 -c -- --mode raw","other --mode raw",
+    ]) { return false }
+    let bounds = policy_text("[[rules]]\nid='cap'\naction='deny'\nflag_max_int=3\nflag_names=['--jobs','-j']\nflag_min_int=1") ?? { return false }
+    picks(bounds,"cap",["job -j4","job --jobs=0"]) && picks(bounds,"default",["job -j3"]) &&
+        picks(p,"later",["runner -c -j1 --legacy"])
+}
+
+fn stream_cases_350() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = policy_text(r#"[[rules]]
+id = "errors"
+action = "deny"
+match_cmd = "emit"
+stderr_redirected_to_file = true
+ignore_dev_null = true
+[[rules]]
+id = "output"
+action = "deny"
+match_cmd = "emit"
+stdout_redirected_to_file = true
+ignore_dev_null = true
+[[rules]]
+id = "pipeline"
+action = "ask"
+match_cmd = "emit"
+stdout_to_pipe = true
+"#) ?? { return false }
+    picks(p,"errors",["emit 2>>err","emit 2> err","emit &>both","emit 2>err >/dev/null"]) &&
+        picks(p,"output",["emit >out 2>/dev/null"]) &&
+        picks(p,"pipeline",["emit | head","emit |& tail"]) &&
+        picks(p,"default",["emit 2>&1","emit >/dev/null","emit 2>/dev/null","emit &>/dev/null","emit '|'","emit || true"])
+}
+
+fn action_cases_350() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = policy_text(r#"[[rules]]
+id = "heads-up"
+action = "warn"
+match_cmd = "build"
+[[rules]]
+id = "review"
+action = "ask"
+match_cmd = "submit"
+[[rules]]
+id = "external"
+action = "escalate"
+match_cmd = "deploy"
+[[rules]]
+id = "stop"
+action = "deny"
+match_arg = "--stop"
+"#) ?? { return false }
+    for (cmd,action) in [("build","warn"),("submit","ask"),("deploy","escalate"),("deploy --stop","deny")] {
+        let v = route(ToolEvent { command: cmd.clone() },p)
+        if routed_action(v) != action || v.escalate != (action == "escalate") { return false }
+        let json = format_explain_json(v,p)
+        if action != "deny" && !json.contains("\"escalation\":{\"action\":\"$action\"") { return false }
+        for provider in ["claude","codex"] {
+            let line = format_response(v,provider,false)
+            if action == "warn" {
+                if line != "{}" { return false }
+            } else {
+                let obj = object_fields(line) ?? { return false }
+                if obj.spans.len() != 1 || !obj.spans.contains("hookSpecificOutput") ||
+                    !line.contains("\"permissionDecision\":\"deny\"") { return false }
+            }
+        }
+    }
+    true
+}
+
+fn always_cases_350(root: str) -> bool
+    needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed, Invalid } {
+    let a = "$root/first.toml"
+    let b = "$root/second.toml"
+    let extra = "$root/optional.toml"
+    std.sys.write_text(a,r#"[[rules]]
+id = "first"
+action = "deny"
+match_cmd = "job"
+flag_max_int = { "--jobs" = 2 }
+[[tests]]
+cmd = "job --other safe --jobs 4"
+expect = "deny"
+expect_rule = "first"
+"#)?
+    std.sys.write_text(b,"[[rules]]\nid='second'\naction='ask'\nmatch_cmd='other'\n[[tests]]\ncmd='other'\nexpect='ask'\n")?
+    std.sys.write_text(extra,"[[rules]]\nid='optional'\naction='deny'\nmatch_cmd='job'\n")?
+    let args = ["--always-policy-file",a.clone(),"--always-policy-file",b.clone(),"--json"]
+    for mode in ["why","explain","check","policy","test-policy"] {
+        let line: Vec<str> = [mode.clone()]
+        if mode == "policy" { line.push("lint") }
+        else if mode == "test-policy" { line.push("--flag-order") }
+        else {
+            line.push("--policy")
+            line.push(extra.clone())
+            if mode != "check" { line.push("--cmd"); line.push("job --jobs=3") }
+        }
+        for arg in args { line.push(arg.clone()) }
+        let clean = mode == "policy" || mode == "test-policy"
+        let out = captured(line,r#"{"command":"job --jobs=3"}"#,if clean { 0 } else { 2 })?
+        if mode == "test-policy" {
+            if !out.contains("\"total\":3") { return false }
+        } else if !out.contains("\"always_policy_loaded\":true") || !out.contains("\"always_policy_count\":2") ||
+            !out.contains("second.toml") || (!clean && !out.contains("\"rule_id\":\"first\"")) { return false }
+    }
+    let repo = scope_fixture("$root/mandatory","outside")?
+    let scoped = captured(["explain","--cwd",repo,"--repo-state-dir","$root/mandatory/state",
+        "--always-policy-file",a.clone(),"--policy","$root/absent.toml","--cmd","job --jobs=3","--json"],"",2)?
+    if !scoped.contains("\"scope_off\":true") || !scoped.contains("\"rule_id\":\"first\"") { return false }
+    let missing = captured(["check","--always-policy-file","$root/missing.toml","--json"],"{}",2)?
+    let bad = captured(["policy","lint","--always-policy-file",root.clone(),"--json"],"",2)?
+    missing.contains("--always-policy-file") && missing.contains("missing policy file") && bad.contains("expected regular file")
+}
+
+fn invalid_cases_350() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let head = "[[rules]]\nid='typed'\naction='deny'\n"
+    for (row,key) in [
+        ("flag_min_int={'--size'=3}\nflag_max_int={'--size'=2}","flag_min_int"),
+        ("flag_max_int={'--size'='bad'}","flag_max_int"),
+        ("flag_allowed_globs={'--file'=['[bad']}","flag_allowed_globs"),
+        ("match_raw_regex='('","match_raw_regex"),
+        ("flag_forms={'--jobs'=['-j']}\nflag_required=['-x']","flag_required"),
+        ("flag_forms={'--jobs'=['-j'],'--just'=['-j']}","flag_forms"),
+    ] {
+        let failure = try { let _ = policy_text("$head$row")?; "" } catch { Invalid { reason } => reason.clone() }
+        if !failure.contains(key) { return false }
+    }
+    let p = policy_text("$head\nflag_denied_values={'--mode'=['sample-private-value']}\nreplacement='send --password sample-private-value'") ?? { return false }
+    let e = ToolEvent { command: "work --mode sample-private-value" }
+    let v = evaluate(e,p)
+    enrich_verdict(mut v,Options { mode: "check" },e)
+    v.action == "deny" && !v.replacement.contains("sample-private-value") && !v.explain_cmd.contains("sample-private-value") &&
+        !safe_inline_arg("cat .env.synthetic") && !safe_inline_arg("Authorization: Bearer sample-private-value")
+}
+
+// Time the full normalized hook decision, including shell parsing, file
+// fencing and routing. Policy compilation and JSON transport are outside it.
+fn hook_p50() -> u64 needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
+    let source = ""
+    let tools = ["git","btest","bcode","blood","npm","cargo","make","docker","curl","rg"]
+    for i in 0..50 {
+        source.push("[[rules]]\nid='limit-$i'\naction='deny'\nmatch_cmds=['${tools[i%10]}']\n")
+        if i < 10 { source.push("flag_max_int={'--jobs'=4}\n") }
+        else if i < 20 { source.push("flag_denied_values={'--mode'=['unsafe','raw']}\n") }
+        else if i < 30 { source.push("flag_allowed_globs={'--output'=['build/*']}\n") }
+        else if i < 40 { source.push("stderr_redirected_to_file=true\nignore_dev_null=true\n") }
+        else { source.push("match_args_any=['--forbidden']\n") }
+    }
+    let p = policy_text(source)?
+    if p.rules.len() != 50 || p.index.named.len() != 10 { fail Invalid {} }
+    let events = [ToolEvent { command: cmd.clone() } for cmd in [
+        "git status","btest run --jobs 2 --compact","blood check","cargo build --jobs 12","make --mode raw",
+        "rg pattern src","docker build --output=build/result","npm test","curl --forbidden","bcode search main",
+    ]]
+    let samples = Vec.new<u64>()
+    for i in 0..501 {
+        let n = i % events.len()
+        let start = std.perf.now_ns()
+        let v = route(events[n],p)
+        samples.push(std.perf.now_ns() - start)
+        if (v.action == "deny") != (n == 3 || n == 4 || n == 8) { fail Invalid {} }
+    }
+    samples.sort()
+    samples[samples.len()/2]
+}
+
+test "v3.5 typed aliases bounds and borrowed forms" {
+    provide { std.sys.Host } { assert typed_cases() }
+}
+
+test "v3.5 stream destinations" {
+    provide { std.sys.Host } { assert stream_cases_350() }
+}
+
+test "v3.5 action precedence and native schemas" {
+    provide { std.sys.Host } { assert action_cases_350() }
+}
+
+test "v3.5 mandatory layers across commands" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("mandatory")?
+        defer std.r#test.TempDir.close(move dir)?
+        assert always_cases_350(dir.path())?
+    }
+}
+
+test "v3.5 invalid matchers and secret-safe hints" {
+    provide { std.sys.Host } { assert invalid_cases_350() }
+}
+
+test "v3.5 P24 hook evaluation p50 with 50 compiled rules" {
+    provide { std.sys.Host } {
+        let ns = hook_p50()?
+        std.sys.Stdio.eprintln("P24 p50=$ns ns")
+        assert ns < 100000
+    }
+}

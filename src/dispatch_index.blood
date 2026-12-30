@@ -1,0 +1,81 @@
+namespace bguard
+
+// Zero is reserved for rules constructed directly by library callers.
+const COMPILED: u64 = 1
+const FLAGS: u64 = 2
+const DENIED: u64 = 4
+const ALLOWED_GLOBS: u64 = 8
+const INT_BOUNDS: u64 = 16
+const REQUIRED: u64 = 32
+const PIPES: u64 = 64
+const REDIRECTS: u64 = 128
+const OPERANDS: u64 = 256
+const RAW_REGEX: u64 = 512
+const SEPARATE: u64 = 1024
+const EQUALS: u64 = 2048
+const ATTACHED: u64 = 4096
+const ARGUMENTS: u64 = 8192
+
+struct RuleIndex {
+    count: u64 = 0, writes: bool = false,
+    named: Map<str,Vec<u64>> = Map.new<str,Vec<u64>>(),
+    general: Vec<u64> = [],
+}
+
+fn lower_case_name(w: str) -> bool {
+    for i in 0..w.len() {
+        if w.byte(i) >= 'A' && w.byte(i) <= 'Z' { return false }
+    }
+    true
+}
+
+fn binary_equals(w: str, name: str) -> bool {
+    if !w.contains("/") { return w == name }
+    base_name(w) == name
+}
+
+fn index_rule(mut index: RuleIndex, r: Rule) {
+    let at = index.count
+    index.count += 1
+    if !r.match_write_targets.is_empty() { index.writes = true }
+    if r.cmd == "" && r.match_cmds.is_empty() { index.general.push(at); return }
+    if r.cmd != "" { add_binary(mut index,r.cmd,at); return }
+    for name in r.match_cmds { add_binary(mut index,name,at) }
+}
+
+fn add_binary(mut index: RuleIndex, name: str, at: u64) {
+    let bucket = index.named.remove(name) ?? []
+    if bucket.is_empty() || bucket[bucket.len()-1] != at { bucket.push(at) }
+    index.named.insert(name.clone(),move bucket)
+}
+
+fn action_rank(action: str) -> u64 {
+    match action {
+        "deny" => 5, "defer" => 4, "ask" => 3, "escalate" => 2, "warn" => 1, _ => 0,
+    }
+}
+
+fn rule_features(r: Rule) -> u64 {
+    let mask = COMPILED
+    if !r.flags.is_empty() {
+        mask = mask | FLAGS
+        if flag_form_allowed(r.flag_forms,"separate") { mask = mask | SEPARATE }
+        if flag_form_allowed(r.flag_forms,"equals") { mask = mask | EQUALS }
+        if flag_form_allowed(r.flag_forms,"attached") { mask = mask | ATTACHED }
+        for f in r.flags {
+            if !f.denied.is_empty() { mask = mask | DENIED }
+            if !f.globs.is_empty() { mask = mask | ALLOWED_GLOBS }
+            if f.min.is_some() || f.max.is_some() { mask = mask | INT_BOUNDS }
+            if f.required { mask = mask | REQUIRED }
+        }
+    }
+    if r.stdin_from_pipe.is_some() || r.stdout_to_pipe.is_some() { mask = mask | PIPES }
+    if r.stdout_redirected_to_file.is_some() || r.stderr_redirected_to_file.is_some() { mask = mask | REDIRECTS }
+    if r.has_file_operands.is_some() { mask = mask | OPERANDS }
+    if r.raw_regex.is_some() { mask = mask | RAW_REGEX }
+    if !r.match_cmds.is_empty() || !r.match_cmd_globs.is_empty() || !r.match_args_any.is_empty() ||
+        !r.match_args_globs.is_empty() || !r.unless_args_any.is_empty() || !r.unless_exec_globs.is_empty() {
+        mask = mask | ARGUMENTS
+    }
+    mask
+}

@@ -1,0 +1,146 @@
+namespace bguard
+
+struct FlagSpec {
+    name: str, aliases: Vec<str> = [],
+    denied: Vec<str> = [], globs: Vec<str> = [],
+    min: Option<i64> = .None, max: Option<i64> = .None,
+    required: bool = false,
+}
+
+fn valid_flag(name: str) -> bool {
+    if !name.starts_with("-") || name == "-" || name == "--" || name.contains("=") { return false }
+    for i in 0..name.len() { if name.byte(i) <= 32 { return false } }
+    true
+}
+
+fn flag_slot(mut flags: Vec<FlagSpec>, name: str) -> u64 fails { Invalid } {
+    if !valid_flag(name) { fail Invalid { reason: "typed flag needs a valid flag name" } }
+    for i in 0..flags.len() { if flags[i].name == name { return i } }
+    if flags.len() >= 1024 { fail Invalid { reason: "typed flag limit exceeded" } }
+    flags.push(FlagSpec { name: name.clone() })
+    flags.len() - 1
+}
+
+fn set_constraint(mut flags: Vec<FlagSpec>, key: str, name: str, value: toml.Value) fails { Invalid } {
+    let i = flag_slot(mut flags,name)?
+    if key == "flag_min_int" || key == "flag_max_int" {
+        let .Int { v } = value else { fail Invalid { reason: "$key needs an integer" } }
+        if key == "flag_min_int" && !flags[i].min.is_some() { flags[i].min = .Some(v); return }
+        if key == "flag_max_int" && !flags[i].max.is_some() { flags[i].max = .Some(v); return }
+    } else {
+        let values = strings(value) ?? { fail Invalid { reason: "$key needs a nonempty string list" } }
+        if key == "flag_forms" && flags[i].aliases.is_empty() { flags[i].aliases = move values; return }
+        if key == "flag_denied_values" && flags[i].denied.is_empty() { flags[i].denied = move values; return }
+        if key == "flag_allowed_globs" && flags[i].globs.is_empty() {
+            for g in values {
+                if g.contains("[") || g.contains("]") || g.contains("\\") {
+                    fail Invalid { reason: "invalid flag_allowed_globs pattern (use * and ? only)" }
+                }
+            }
+            flags[i].globs = move values
+            return
+        }
+    }
+    fail Invalid { reason: "duplicate flag in $key" }
+}
+
+// A table and a list of [name, value] pairs have the same compiled form.
+fn constraints(mut r: Rule, key: str, value: toml.Value) fails { Invalid } {
+    if value is .Table { entries } {
+        if entries.is_empty() { fail Invalid { reason: "empty $key" } }
+        for item in entries { set_constraint(mut r.flags,key,item.key,item.value)? }
+        return
+    }
+    if value is .Array { items } {
+        if items.is_empty() { fail Invalid { reason: "empty $key" } }
+        for pair in items {
+            let .Array { items: parts } = pair else { fail Invalid { reason: "$key needs flag/value pairs" } }
+            if parts.len() != 2 { fail Invalid { reason: "$key needs flag/value pairs" } }
+            set_constraint(mut r.flags,key,scalar(parts[0])?,parts[1])?
+        }
+        return
+    }
+    fail Invalid { reason: "$key needs a flag table or pairs" }
+}
+
+fn compile_flags(mut r: Rule) fails { Invalid } {
+    let declared = Set.new<str>()
+    for f in r.flags {
+        if !declared.insert(f.name.clone()) { fail Invalid { reason: "ambiguous flag alias" } }
+        for alias in f.aliases {
+            if !valid_flag(alias) || !declared.insert(alias.clone()) { fail Invalid { reason: "invalid or ambiguous flag alias in flag_forms" } }
+        }
+        if f.min is .Some(lo) && f.max is .Some(hi) && lo > hi {
+            fail Invalid { reason: "flag_min_int exceeds flag_max_int" }
+        }
+    }
+    let aliases = for f in r.flags { if !f.aliases.is_empty() { break true } } else { false }
+    let declared_flags = !r.flags.is_empty()
+    for name in r.flag_required {
+        let slot = for i in 0..r.flags.len() {
+            if r.flags[i].name == name || r.flags[i].aliases.contains(name) { break i }
+        } else { r.flags.len() }
+        if slot == r.flags.len() {
+            if (aliases || !r.flag_names.is_empty() || (!name.starts_with("--") && declared_flags)) && !r.flag_names.contains(name) { fail Invalid { reason: "unknown flag alias in flag_required" } }
+            slot = flag_slot(mut r.flags,name)?
+        }
+        if r.flags[slot].required { fail Invalid { reason: "duplicate flag_required" } }
+        r.flags[slot].required = true
+    }
+    for f in r.flags {
+        if !f.required && f.denied.is_empty() && f.globs.is_empty() && !f.min.is_some() && !f.max.is_some() {
+            fail Invalid { reason: "unused alias in flag_forms" }
+        }
+    }
+    r.features = rule_features(r)
+}
+
+fn outside_constraint(f: FlagSpec, mask: u64, value: str) -> bool {
+    if mask & DENIED != 0 && f.denied.contains(value) { return true }
+    if mask & ALLOWED_GLOBS != 0 && !f.globs.is_empty() && !any_text(f.globs,value) { return true }
+    if mask & INT_BOUNDS != 0 && (f.min.is_some() || f.max.is_some()) {
+        let n = std.num.parse_i64(value) ?? { return true }
+        if f.min is .Some(lo) && n < lo { return true }
+        if f.max is .Some(hi) && n > hi { return true }
+    }
+    false
+}
+
+fn flag_offset(mask: u64, name: str, word: str) -> u64 {
+    if !word.starts_with(name) { return 0 }
+    if name.len() == word.len() { return if mask & SEPARATE != 0 { 1 } else { 0 } }
+    if word.byte(name.len()) == '=' { return if mask & EQUALS != 0 { name.len()+1 } else { 0 } }
+    if mask & ATTACHED != 0 && short_flag(name) { return name.len() }
+    0
+}
+
+// Scan by constraint so required aliases share one presence bit and no
+// per-event set or copied argv is needed. Offset 1 means a separate value.
+fn typed_violation(r: Rule, argv: [str], first: u64) -> bool {
+    let mask = r.features
+    for f in r.flags {
+        let seen = false
+        let takes_value = !f.denied.is_empty() || !f.globs.is_empty() || f.min.is_some() || f.max.is_some()
+        let i = first
+        while i < argv.len() {
+            let w = argv[i]
+            i += 1
+            if w == "--" { break }
+            let off = flag_offset(mask,f.name,w)
+            for alias in f.aliases {
+                if off != 0 { break }
+                off = flag_offset(mask,alias,w)
+            }
+            if off == 0 { continue }
+            seen = true
+            if !takes_value { break }
+            if off == 1 {
+                if i == argv.len() || (argv[i].starts_with("-") && argv[i] != "-" && !negative_number(argv[i])) { return true }
+                if outside_constraint(f,mask,argv[i]) { return true }
+                i += 1
+            } else if outside_constraint(f,mask,w[off..]) { return true }
+        }
+        if mask & REQUIRED != 0 && f.required && !seen { return true }
+    }
+    false
+}

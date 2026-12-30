@@ -4,7 +4,7 @@ fn arg_value(entries: Vec<str>, w: str) -> bool {
     if entries.contains(w) { return true }
     if w.starts_with("-") {
         let eq = w.find("=") ?? { return false }
-        return entries.contains(w[..eq].clone())
+        return entries.contains(w[..eq])
     }
     false
 }
@@ -100,12 +100,12 @@ fn flag_violation(r: Rule, argv: Vec<str>, first: u64) -> bool {
             if w.starts_with(flag) {
                 if allow_eq && w.len() > flag.len() && w.byte(flag.len()) == '=' {
                     count += 1
-                    if check_vals && !r.flag_allowed_values.contains(w[flag.len() + 1..].clone()) { return true }
+                    if check_vals && !r.flag_allowed_values.contains(w[flag.len() + 1..]) { return true }
                     break
                 }
                 if allow_att && short_flag(flag) && w.len() > 2 {
                     count += 1
-                    if check_vals && !r.flag_allowed_values.contains(w[2..].clone()) { return true }
+                    if check_vals && !r.flag_allowed_values.contains(w[2..]) { return true }
                     break
                 }
             }
@@ -197,44 +197,51 @@ fn command_has_file_operands(argv: Vec<str>, first: u64, program: str) -> bool {
     if pattern_first && !explicit_pattern { operands >= 2 } else { operands >= 1 }
 }
 
-fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, home: str) -> bool needs { std.sys.Fs } {
+fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, home: str, simple_binary: bool) -> bool needs { std.sys.Fs } {
     if !r.match_raw_contains.is_empty() {
         let hit = for part in r.match_raw_contains { if e.command.contains(part) { break true } } else { false }
         if !hit { return false }
     }
     if !r.match_raw_globs.is_empty() && !any_text(r.match_raw_globs,e.command) { return false }
-    if r.stdin_from_pipe is .Some(want) {
-        if e.command == "" || c.stdin_from_pipe != want { return false }
+    if r.features & RAW_REGEX != 0 && r.raw_regex is .Some(re) && !re.matches(e.command) { return false }
+    if r.features == 0 || r.features & (PIPES | REDIRECTS) != 0 {
+        if r.stdin_from_pipe is .Some(want) {
+            if e.command == "" || c.stdin_from_pipe != want { return false }
+        }
+        if r.stdout_to_pipe is .Some(want) {
+            if e.command == "" || c.stdout_to_pipe != want { return false }
+        }
+        if r.stdout_redirected_to_file is .Some(want) {
+            let actual = if r.ignore_dev_null { c.stdout_redirected_to_non_null } else { c.stdout_redirected_to_file }
+            if e.command == "" || actual != want { return false }
+        }
+        if r.stderr_redirected_to_file is .Some(want) {
+            let actual = if r.ignore_dev_null { c.stderr_redirected_to_non_null } else { c.stderr_redirected_to_file }
+            if e.command == "" || actual != want { return false }
+        }
     }
-    if r.stdout_to_pipe is .Some(want) {
-        if e.command == "" || c.stdout_to_pipe != want { return false }
-    }
-    if r.stdout_redirected_to_file is .Some(want) {
-        let actual = if r.ignore_dev_null { c.stdout_redirected_to_non_null } else { c.stdout_redirected_to_file }
-        if e.command == "" || actual != want { return false }
-    }
-    if r.stderr_redirected_to_file is .Some(want) {
-        let actual = if r.ignore_dev_null { c.stderr_redirected_to_non_null } else { c.stderr_redirected_to_file }
-        if e.command == "" || actual != want { return false }
-    }
-    if r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() &&
-        r.match_args_globs.is_empty() && r.unless_args_any.is_empty() && r.unless_exec_globs.is_empty() &&
-        r.match_write_targets.is_empty() && r.flag_names.is_empty() && !r.has_file_operands.is_some() { return true }
     if !r.match_write_targets.is_empty() && !writes_to(r.match_write_targets,base,targets,home) { return false }
-    let at = command_index(c.argv)
+    if r.features != 0 && r.features & (ARGUMENTS | FLAGS | OPERANDS) == 0 && r.flag_names.is_empty() { return true }
+    let at = if simple_binary { 0 } else { command_index(c.argv) }
     if at >= c.argv.len() {
         return r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() &&
-            r.match_args_globs.is_empty() && r.flag_names.is_empty() && !r.has_file_operands.is_some()
+            r.match_args_globs.is_empty() && r.flags.is_empty() && r.flag_names.is_empty() && !r.has_file_operands.is_some()
     }
     let program = c.argv[at]
     let launcher = at > 0 && !r.match_cmds.is_empty() && command_named(r,base_name(c.argv[0]))
-    if !launcher && !r.match_cmds.is_empty() && !command_named(r,program_name(c.argv,at)) { return false }
+    if !launcher && !r.match_cmds.is_empty() {
+        if simple_binary || (at == 0 && !program.contains("/") && lower_case_name(program)) {
+            if !r.match_cmds.contains(program) { return false }
+        } else if !command_named(r,program_name(c.argv,at)) { return false }
+    }
     if !script_selector(r,base,c,program) { return false }
     let first = if launcher { 1 } else { at + 1 }
     if r.has_file_operands is .Some(want) {
         if e.command == "" || command_has_file_operands(c.argv, first, program) != want { return false }
     }
-    if !r.flag_names.is_empty() && !flag_violation(r,c.argv,first) { return false }
+    if r.features & FLAGS != 0 || !r.flag_names.is_empty() {
+        if !typed_violation(r,c.argv,first) && (r.flag_names.is_empty() || !flag_violation(r,c.argv,first)) { return false }
+    }
     let exact = r.match_args_any.is_empty()
     let pattern = r.match_args_globs.is_empty()
     if exact && pattern && r.unless_args_any.is_empty() { return true }

@@ -14,6 +14,9 @@ pub struct LintFinding {
 @derive(std.Json)
 pub struct LintReport {
     policy_loaded: bool = false,
+    always_policy_loaded: bool = false,
+    always_policy_count: u64 = 0,
+    policy_layers: Vec<PolicyLayer> = [],
     rules: u64 = 0,
     tests: u64 = 0,
     findings: Vec<LintFinding> = [],
@@ -44,9 +47,7 @@ fn rule_args(r: Rule) -> Vec<str> {
 }
 
 fn action_shadows(earlier: str, later: str) -> bool {
-    if earlier == "deny" { return true }
-    if earlier == "defer" { return later == "defer" || later == "allow" }
-    earlier == "allow" && later == "allow"
+    action_rank(earlier) >= action_rank(later)
 }
 
 fn same_env_conditions(a: Rule, b: Rule) -> bool {
@@ -63,6 +64,8 @@ fn same_env_conditions(a: Rule, b: Rule) -> bool {
 }
 
 fn rule_subsumes(a: Rule, b: Rule) -> bool {
+    // Do not infer inclusion of different typed value domains or regexes.
+    if a.raw_regex.is_some() || !a.flags.is_empty() || (!a.flag_names.is_empty() && a.flag_forms != b.flag_forms) { return false }
     if !same_env_conditions(a, b) { return false }
     if !subset_str(b.tools, a.tools) { return false }
     if !subset_str(rule_cmds(b), rule_cmds(a)) { return false }
@@ -87,6 +90,7 @@ fn rule_subsumes(a: Rule, b: Rule) -> bool {
             if !b.unless_exec_globs.contains(ex) { return false }
         }
     }
+    if a.ignore_dev_null != b.ignore_dev_null { return false }
     if a.stdin_from_pipe.is_some() && a.stdin_from_pipe != b.stdin_from_pipe { return false }
     if a.stdout_to_pipe.is_some() && a.stdout_to_pipe != b.stdout_to_pipe { return false }
     if a.stdout_redirected_to_file.is_some() && a.stdout_redirected_to_file != b.stdout_redirected_to_file { return false }
@@ -246,8 +250,13 @@ fn lint_policy(p: Policy) -> LintReport needs { std.sys.Fs, std.sys.Env } {
     for f in findings {
         if f.severity == "error" { errors += 1 } else { warnings += 1 }
     }
+    let count: u64 = 0
+    for layer in p.layers { if layer.scope == "always" && layer.status == "loaded" { count += 1 } }
     LintReport {
         policy_loaded: p.loaded,
+        always_policy_loaded: p.always_loaded,
+        always_policy_count: count,
+        policy_layers: p.layers.clone(),
         rules: p.rules.len(),
         tests: p.cases.len(),
         ok: findings.is_empty(),
@@ -304,6 +313,11 @@ fn join_shell_words(words: Vec<str>) -> str {
     std.text.join(parts, " ")
 }
 
+fn negative_number(w: str) -> bool {
+    let n: Option<i64> = try std.num.parse_i64(w)
+    w.starts_with("-") && n.is_some()
+}
+
 // Generate argument-order permutations for multi-flag single commands so
 // test-policy --flag-order catches cross-flag leaks and order dependence.
 fn flag_order_permutations(cmd: str) -> Vec<str> {
@@ -327,7 +341,7 @@ fn flag_order_permutations(cmd: str) -> Vec<str> {
         if w.contains("=") {
             groups.push([w.clone()])
             i += 1
-        } else if i + 1 < a.len() && !a[i + 1].starts_with("-") {
+        } else if i + 1 < a.len() && (!a[i + 1].starts_with("-") || negative_number(a[i+1])) {
             groups.push([w.clone(), a[i + 1].clone()])
             i += 2
         } else {

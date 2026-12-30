@@ -106,12 +106,26 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
         } else if k == "flag_names" {
             r.flag_names = strings(entry.value)?
             for f in r.flag_names {
-                if !f.starts_with("-") || f == "-" || f == "--" || f.contains("=") {
+                if !valid_flag(f) {
                     fail Invalid { reason: "flag_names must contain flag names like -j or --jobs" }
                 }
             }
         } else if k == "flag_allowed_values" {
             r.flag_allowed_values = strings(entry.value)?
+        } else if k == "flag_required" {
+            r.flag_required = strings(entry.value)?
+        } else if one(k,["flag_denied_values","flag_allowed_globs","flag_min_int","flag_max_int"]) ||
+            (k == "flag_forms" && entry.value is .Table { .. }) {
+            if entry.value is .Int { .. } && one(k,["flag_min_int","flag_max_int"]) {
+                // TOML key order must not affect scalar bounds.
+                let names = Vec.new<str>()
+                for row in entries { if row.key == "flag_names" { names = strings(row.value)? } }
+                if names.is_empty() { fail Invalid { reason: "$k needs flag_names or a flag table" } }
+                for name in names { set_constraint(mut r.flags,k,name,entry.value)? }
+            } else { constraints(mut r,k,entry.value)? }
+        } else if k == "match_raw_regex" {
+            r.raw_regex = .Some(regex.Matcher.compile(scalar(entry.value)?,regex.CompileOptions {}) ??
+                { fail Invalid { reason: "invalid match_raw_regex" } })
         } else if k == "flag_forms" {
             r.flag_forms = strings(entry.value)?
             let seen_forms = Set.new<str>()
@@ -154,7 +168,7 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             else if k == "reason" { r.reason = move v }
             else if k == "deny_code" { r.deny_code = move v }
             else if k == "cause" { r.cause = move v }
-            else if k == "replacement" { r.replacement = move v }
+            else if k == "replacement" { r.replacement = if safe_inline_arg(v) { move v } else { "[redacted]" } }
             else if k == "match_cmd" { r.cmd = move v }
             else if k == "match_exec" {
                 if v.contains("\\") || v.split("/").contains("..") || v.ends_with("/") || v == "." || v.ends_with("/.") ||
@@ -174,11 +188,12 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             else { fail bad_key(k) }
         }
     }
-    if r.id == "" || !one(r.action, ["allow","deny","defer"]) { fail Invalid { reason: "rule needs an id and a valid action" } }
-    if (!r.flag_allowed_values.is_empty() || !r.flag_forms.is_empty() || r.max_flag_occurrences.is_some()) && r.flag_names.is_empty() {
+    if r.id == "" || !one(r.action, ["allow","deny","defer","warn","ask","escalate"]) { fail Invalid { reason: "rule needs an id and a valid action" } }
+    compile_flags(mut r)?
+    if (!r.flag_allowed_values.is_empty() || (!r.flag_forms.is_empty() && r.flags.is_empty()) || r.max_flag_occurrences.is_some()) && r.flag_names.is_empty() {
         fail Invalid { reason: "flag_names is required with flag_allowed_values, flag_forms, or max_flag_occurrences" }
     }
-    if !r.flag_names.is_empty() && r.flag_allowed_values.is_empty() && !r.max_flag_occurrences.is_some() {
+    if !r.flag_names.is_empty() && r.flags.is_empty() && r.flag_allowed_values.is_empty() && !r.max_flag_occurrences.is_some() {
         fail Invalid { reason: "flag_names requires flag_allowed_values or max_flag_occurrences" }
     }
     validate_exemption(r)?
@@ -242,7 +257,7 @@ fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
         else if key == "expect_rule" { e.expect_rule = move v }
         else { fail bad_key(key) }
     }
-    if !one(e.expected, ["deny","allow","defer","escalate"]) || (e.command == "" && e.file_path == "") { fail Invalid {} }
+    if !one(e.expected, ["deny","allow","defer","escalate","warn","ask"]) || (e.command == "" && e.file_path == "") { fail Invalid {} }
     if tool != "" { set_tool(mut e,tool)? }
     else if e.command == "" { e.tool_name = "file" }
     e
@@ -322,6 +337,7 @@ fn append_policy_scoped(mut p: Policy, mut ids: Set<str>, s: str, source_file: s
                 r.rule_scope = scope_label.clone()
                 let src_lines = if entry.key == "rules" { rules_lines } else { rule_lines }
                 if idx < src_lines.len() { r.source_line = src_lines[idx] }
+                index_rule(mut p.index,r)
                 p.rules.push(move r)
             } else {
                 if p.cases.len() >= 1024 { fail Invalid {} }
@@ -349,6 +365,13 @@ fn load_policy_scoped(path: str, scope_label: str) -> Policy needs { std.sys.Fs 
         let exists = try { std.sys.Fs.exists(file)? } catch { _ => fail Invalid {} }
         if !exists { return Policy {} }
     }
+    let p = Policy {}
+    let ids = Set.new<str>()
+    append_policy_file(mut p,mut ids,file,scope_label)?
+    p
+}
+
+fn append_policy_file(mut p: Policy, mut ids: Set<str>, file: str, scope_label: str) needs { std.sys.Fs } fails { Invalid } {
     let st = try { std.sys.Fs.stat(file)? } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { fail file_error(file,"missing policy file") }
@@ -356,20 +379,19 @@ fn load_policy_scoped(path: str, scope_label: str) -> Policy needs { std.sys.Fs 
         }
     }
     if !(st.kind is .File) || st.len > 1048576 { fail file_error(file,"expected regular file up to 1 MiB") }
-    let s = try { std.sys.Fs.read_text(file)? } catch { _ => fail Invalid {} }
-    let p = Policy {}
-    let ids = Set.new<str>()
+    let s = std.sys.Fs.read_text(file) ?? { fail file_error(file,"cannot read policy file as UTF-8") }
+    let before = p.rules.len()
+    let routes = p.escalations.len()
     let source = base_name(file)
     try { append_policy_scoped(mut p, mut ids, s, source, scope_label)? } catch { Invalid { reason } => fail file_error(file,reason) }
     p.layers.push(PolicyLayer {
         scope: scope_label.clone(),
         source,
         status: "loaded",
-        rules: p.rules.len(),
-        escalations: p.escalations.len(),
+        rules: p.rules.len() - before,
+        escalations: p.escalations.len() - routes,
     })
     if scope_label == "always" { p.always_loaded = true }
-    p
 }
 
 fn load_policies(path: str, dirs: Vec<str>) -> Policy needs { std.sys.Fs } fails { Invalid } {

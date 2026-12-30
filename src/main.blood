@@ -9,7 +9,7 @@ struct Options {
     // Positions in the full argv including the executable. Zero means absent.
     inspection: Inspection = Inspection {},
     state: str = "", off_when_unregistered: bool = false, project_env: str = "", ignore_off: Vec<str> = [],
-    new_policy: str = "",
+    new_policy: str = "", always_policy_files: Vec<str> = [],
     mode: str, provider: str = "auto", policy: str = "", policy_dirs: Vec<str> = [], always_policy_dirs: Vec<str> = [], cmd: str = "", file: str = "",
     cwd: str = ".", tool: str = "", escalate_cmd: str = "", escalate_args: Vec<str> = [],
     audit_log: str = "", audit: str = "", log: str = "", json: bool = false, stream: bool = false,
@@ -29,6 +29,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
     let o = Options { mode: a[0].clone() }
     let i: u64 = 1
     if o.mode == "torture-check" && a.len() == 2 && a[1] == "--all" { return o }
+    if o.mode == "why" { o.mode = "explain" }
     if o.mode == "test" { o.mode = "test-policy" }
     if o.mode == "policy" {
         if a.len() < 2 || a[1] != "lint" { fail Invalid {} }
@@ -57,7 +58,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
             i += 2
             continue
         }
-        if !one(k,["--policy-dir","--always-policy-dir","--ignore-off-if-env"]) && !seen.insert(k.clone()) { fail Invalid {} }
+        if !one(k,["--policy-dir","--always-policy-dir","--always-policy-file","--ignore-off-if-env"]) && !seen.insert(k.clone()) { fail Invalid {} }
         i += 1
         if k == "--json" && o.mode != "dispatch" { o.json = true; continue }
         if k == "--off-when-unregistered" && one(o.mode,["dispatch","explain"]) {
@@ -86,6 +87,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
             } else { fail Invalid {} }
         }
         else if k == "--policy-dir" && o.mode != "diff-policy" { o.policy_dirs.push(v.clone()) }
+        else if k == "--always-policy-file" && o.mode != "diff-policy" { o.always_policy_files.push(v.clone()) }
         else if k == "--always-policy-dir" && one(o.mode,["hook","dispatch","explain","test-policy","policy-lint"]) { o.always_policy_dirs.push(v.clone()) }
         else if k == "--filter" && o.mode == "test-policy" { o.filter = v.clone() }
         else if k == "--rule" && o.mode == "test-policy" { o.rule_filter = v.clone() }
@@ -102,7 +104,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
     if one(o.mode,["hook","dispatch"]) && !dispatch_provider(o.provider) { fail Invalid {} }
     if o.state == "" && (o.off_when_unregistered || o.project_env != "" || !o.ignore_off.is_empty()) { fail Invalid {} }
     if one(o.mode,["replay","diff-policy"]) && o.log == "" { fail Invalid {} }
-    if one(o.mode, ["replay","test-policy","policy-lint"]) && o.policy == "" && o.policy_dirs.is_empty() && o.always_policy_dirs.is_empty() && o.state == "" { fail Invalid {} }
+    if one(o.mode, ["replay","test-policy","policy-lint"]) && o.policy == "" && o.policy_dirs.is_empty() && o.always_policy_dirs.is_empty() && o.always_policy_files.is_empty() && o.state == "" { fail Invalid {} }
     if o.mode == "explain" && o.cmd == "" && o.file == "" { fail Invalid {} }
     o
 }
@@ -163,8 +165,8 @@ fn diagnostic_fields(v: Verdict) -> str {
 
 fn format_response(v: Verdict, provider: str, diagnostic: bool) -> str {
     // An internal allow leaves the host's approval flow intact, even for custom rules.
-    if v.action == "allow" && one(provider, ["claude","codex","cursor"]) { return "{}" }
-    let decision = if v.action == "allow" { "allow" } else { "deny" }
+    if permits(v) && one(provider, ["claude","codex","cursor"]) { return "{}" }
+    let decision = if permits(v) { "allow" } else { "deny" }
     let message = std.json.encode(format_hook_reason(v))
     // Native hooks receive their own schema. The diagnostic CLI also exposes
     // the structured diagnostic fields at the top level on blocked calls.
@@ -181,7 +183,7 @@ fn format_response(v: Verdict, provider: str, diagnostic: bool) -> str {
 }
 
 fn is_policy_refusal(v: Verdict) -> bool {
-    one(v.action, ["deny", "defer"]) &&
+    one(v.action, ["deny", "defer", "ask", "escalate"]) &&
         !one(v.deny_code, ["usage", "io", "event", "policy", "audit", "dispatch_no_escalate_cmd", "dispatch_escalate_failed"])
 }
 
@@ -189,8 +191,15 @@ fn emit(v: Verdict, provider: str, mode: str) -> u8 needs { std.sys.Stdio } {
     // Both Claude and Codex require the native hook schema on dispatch.
     let diagnostic = mode == "check" || (mode == "dispatch" && !one(provider, ["claude", "codex"]))
     let line = format_response(v,provider,diagnostic)
+    send_decision(v,mode,line)
+}
+
+fn permits(v: Verdict) -> bool { v.action == "allow" || v.action == "warn" }
+
+fn send_decision(v: Verdict, mode: str, line: str) -> u8 needs { std.sys.Stdio } {
+    if v.action == "warn" { std.sys.Stdio.eprintln("bguard warning: ${format_hook_reason(v)}") }
     let sent = try std.sys.Stdio.write_out("$line\n")
-    if !sent.is_ok() || (!one(mode,["hook","dispatch"]) && v.action != "allow") {
+    if !sent.is_ok() || (!one(mode,["hook","dispatch"]) && !permits(v)) {
         std.sys.Stdio.eprintln(format_stderr_denial(v))
         return 2
     }
@@ -208,7 +217,7 @@ struct AuditLine {
 // file contents or child output. A failed or short write cannot alter a verdict.
 fn log_block(o: Options, e: ToolEvent, v: Verdict) needs { std.os.Libc, std.sys.Clock, std.sys.Fs } {
     let path = o.audit_log
-    if path == "" || !one(v.action,["deny","defer","escalate"]) { return }
+    if path == "" || !one(v.action,["deny","defer","escalate","ask","warn"]) { return }
     if !(bsafe.fence.check_path(fence(),path) is .Allow) { return }
     let target = e.file_path.clone()
     if e.command != "" {
@@ -239,8 +248,7 @@ fn log_block(o: Options, e: ToolEvent, v: Verdict) needs { std.os.Libc, std.sys.
     if sent.is_err() { return }
 }
 
-fn deliver(o: Options, e: ToolEvent, v: Verdict, provider: str) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let enriched = v.clone()
+fn deliver(o: Options, e: ToolEvent, move enriched: Verdict, provider: str, metadata: str) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     enrich_verdict(mut enriched, o, e)
     if o.audit != "" {
         let audited = enriched.clone()
@@ -253,6 +261,10 @@ fn deliver(o: Options, e: ToolEvent, v: Verdict, provider: str) -> u8 needs { st
         }
     }
     log_block(o,e,enriched)
+    if metadata != "" {
+        let line = format_response(enriched,provider,true)
+        return send_decision(enriched,o.mode,with_metadata(line,enriched,metadata))
+    }
     emit(enriched,provider,o.mode)
 }
 
@@ -261,7 +273,7 @@ fn deliver(o: Options, e: ToolEvent, v: Verdict, provider: str) -> u8 needs { st
 fn hook_verdict(o: Options, e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     if o.mode != "hook" || o.provider != "codex" { return evaluate(e,p) }
     let v = route(e,p)
-    if !v.escalate { return v }
+    if !v.escalate || v.action == "escalate" { return v }
     Verdict { action: "escalate", rule: v.escalate_rule.clone(), deny_code: "escalate", reason: "host review required" }
 }
 
@@ -277,7 +289,7 @@ fn hook_tracked(o: Options, p: Policy, bytes: std.bytes.Bytes, mut refused: bool
         let raw = bytes.to_str() ?? { fail Invalid { reason: "invalid input encoding" } }
         e = normalize(raw,o.provider)?
         if o.state != "" {
-            let scoped = try { scoped_policy(o,e.cwd)? } catch { Invalid { reason } => return deliver(o,e,policy_error(o,reason),e.provider) }
+            let scoped = try { scoped_policy(o,e.cwd)? } catch { Invalid { reason } => return deliver(o,e,policy_error(o,reason),e.provider,"") }
             scoped.image = inspection_image(e.command)
             hook_verdict(o,e,scoped)
         } else if o.stream { evaluate(e,p) } else {
@@ -289,7 +301,8 @@ fn hook_tracked(o: Options, p: Policy, bytes: std.bytes.Bytes, mut refused: bool
         }
     } catch { Invalid { reason } => deny("event",if o.mode != "check" { "invalid or oversized input" } else if reason == "" { "invalid event" } else { reason.clone() }) }
     if is_policy_refusal(v) { refused = true }
-    deliver(o,e,v,if e.provider == "auto" { o.provider.clone() } else { e.provider.clone() })
+    let metadata = if o.mode == "check" && o.json { layer_fields(p) } else { "" }
+    deliver(o,e,move v,if e.provider == "auto" { o.provider.clone() } else { e.provider.clone() },metadata)
 }
 
 // Each LF completes one request. Overflow poisons that whole record and
@@ -316,10 +329,10 @@ fn stream(o: Options, p: Policy, mut refused: bool) -> u8 needs { std.sys.Proces
     if blocked { 2 } else { 0 }
 }
 
-@derive(std.Json,Copy)
+@derive(std.Json)
 struct Counts {
     total: u64 = 0, allow: u64 = 0, deny: u64 = 0, defer_count: u64 = 0,
-    escalate: u64 = 0, regressions: u64 = 0, invalid: u64 = 0, elapsed_ns: u64 = 0,
+    warn: u64 = 0, ask: u64 = 0, escalate: u64 = 0, regressions: u64 = 0, invalid: u64 = 0, elapsed_ns: u64 = 0,
 }
 
 fn tally(mut n: Counts, v: Verdict, expected: str) {
@@ -327,6 +340,8 @@ fn tally(mut n: Counts, v: Verdict, expected: str) {
     if v.escalate { n.escalate += 1 }
     else if v.action == "allow" { n.allow += 1 }
     else if v.action == "deny" { n.deny += 1 }
+    else if v.action == "warn" { n.warn += 1 }
+    else if v.action == "ask" { n.ask += 1 }
     else { n.defer_count += 1 }
     if expected != "" && routed_action(v) != expected { n.regressions += 1 }
 }
@@ -397,6 +412,9 @@ struct CaseFailure {
 
 fn policy_error(o: Options, reason: str) -> Verdict {
     if one(o.mode,["check","explain","test-policy","policy-lint"]) && reason != "" { return deny("policy",reason) }
+    if reason.starts_with("--always-policy-file:") {
+        return deny("policy",if reason.contains("missing policy file") { "--always-policy-file: missing policy file" } else { "--always-policy-file: unreadable or invalid policy file" })
+    }
     if o.mode == "hook" {
         if reason.contains("missing policy file") { return deny("policy","missing policy file") }
         if reason.contains("missing policy directory") { return deny("policy","missing policy directory") }
@@ -448,7 +466,7 @@ fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
     n.elapsed_ns = std.perf.now_ns() - start
     let report = if o.json { std.json.encode(n).replace("\"defer_count\"","\"defer\"") }
         else if o.only_failures && failures.is_empty() { "0 failures (total=${n.total} elapsed_ns=${n.elapsed_ns})" }
-        else { "total=${n.total} allow=${n.allow} deny=${n.deny} defer=${n.defer_count} escalate=${n.escalate} invalid=${n.invalid} regressions=${n.regressions} elapsed_ns=${n.elapsed_ns}" }
+        else { "total=${n.total} allow=${n.allow} deny=${n.deny} defer=${n.defer_count} escalate=${n.escalate} warn=${n.warn} ask=${n.ask} invalid=${n.invalid} regressions=${n.regressions} elapsed_ns=${n.elapsed_ns}" }
     if !failures.is_empty() {
         if o.json {
             report = "${report[..report.len()-1]},\"failures\":${std.json.encode(failures)}}"
@@ -465,11 +483,11 @@ fn batch(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys
 }
 
 fn dispatch_response(o: Options, e: ToolEvent, v: Verdict) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    deliver(o,e,v,o.provider)
+    deliver(o,e,v.clone(),o.provider,"")
 }
 
 fn dispatch_env() -> Vec<str> needs { std.sys.Env } fails { Invalid } {
-    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.4.0"]
+    let vars: Vec<str> = ["BGUARD_DISPATCHED=1","BGUARD_VERSION=3.5.0"]
     for entry in std.sys.Env.vars_bytes() {
         let key = entry.key.to_str() ?? { fail Invalid {} }
         if one(key,["BGUARD_DISPATCHED","BGUARD_VERSION","BLOOD_PROFILE_STATS_FD","BLOOD_PROFILE_ALLOC_SITES","BLOOD_PROFILE_STATS_PPID"]) { continue }
@@ -505,7 +523,7 @@ fn dispatch(o: Options, mut refused: bool) -> u8 needs { std.os.Libc, std.sys.Cl
     let raw = input.to_str() ?? { return dispatch_response(o,ToolEvent {},deny("event","invalid input encoding")) }
     let e = normalize(raw,o.provider) ?? { return dispatch_response(o,ToolEvent {},deny("event","invalid event")) }
     let scope_cwd = if o.off_when_unregistered && !e.cwd_supplied { "" } else { e.cwd.clone() }
-    let p = scoped_policy(o,scope_cwd) ?? { return dispatch_response(o,e,deny("policy","missing or invalid policy")) }
+    let p = try { scoped_policy(o,scope_cwd)? } catch { Invalid { reason } => return dispatch_response(o,e,policy_error(o,reason)) }
     p.image = inspection_image(e.command)
     let v = route(e,p)
     if !v.escalate {
@@ -536,6 +554,9 @@ fn run_tracked(o: Options, mut refused: bool) -> u8 needs { std.os.Libc, std.sys
             let error = policy_error(o,reason)
             enrich_verdict(mut error, o, ToolEvent {})
             log_block(o,ToolEvent {},error)
+            if o.json && one(o.mode,["check","explain","policy-lint"]) {
+                return send_decision(error,o.mode,with_metadata(receipt(error),error,layer_fields(Policy {})))
+            }
             return emit(error,o.provider,o.mode)
         } }
     }
@@ -561,7 +582,7 @@ fn run_tracked(o: Options, mut refused: bool) -> u8 needs { std.os.Libc, std.sys
         if is_policy_refusal(v) { refused = true }
         let line = if o.json { format_explain_json(v, p) } else { format_explain_text(v, p) }
         std.sys.Stdio.write_out("$line\n")?
-        return if v.action == "allow" { 0 } else { 2 }
+        return if permits(v) { 0 } else { 2 }
     }
     if o.mode == "diff-policy" { return diff_policy(o,p)? }
     batch(o,p)?
@@ -570,7 +591,7 @@ fn run_tracked(o: Options, mut refused: bool) -> u8 needs { std.os.Libc, std.sys
 fn is_help_flag(s: str) -> bool { s == "--help" || s == "-h" }
 
 fn is_help_request(a: Vec<str>) -> bool {
-    let modes = ["check","hook","dispatch","explain","replay","diff-policy","test-policy","test","torture-check","policy"]
+    let modes = ["why","check","hook","dispatch","explain","replay","diff-policy","test-policy","test","torture-check","policy"]
     if a.len() == 1 && is_help_flag(a[0]) { return true }
     if a.len() == 2 && is_help_flag(a[0]) && one(a[1], modes) { return true }
     if a.len() == 2 && one(a[0], modes) && is_help_flag(a[1]) { return true }
@@ -598,12 +619,14 @@ fn known_flags(mode: str) -> Vec<str> {
         "replay" => "--policy --policy-dir --log --provider --json",
         "diff-policy" => "--log --json",
         "test-policy" => "--policy --policy-dir --filter --rule --only-failures --flag-order --json",
-        "policy-lint" => "--policy --policy-dir --always-policy-dir --json",
+        "policy-lint" => "--policy --policy-dir --json",
         _ => "--all",
     }
     if one(mode,["hook","dispatch","explain","test-policy"]) {
-        return "$list --always-policy-dir --repo-state-dir --project-env --ignore-off-if-env".split(" ")
+        return "$list --always-policy-file --always-policy-dir --repo-state-dir --project-env --ignore-off-if-env".split(" ")
     }
+    if mode == "policy-lint" { return "$list --always-policy-file --always-policy-dir".split(" ") }
+    if one(mode,["check","replay"]) { return "$list --always-policy-file".split(" ") }
     list.split(" ")
 }
 
@@ -621,7 +644,7 @@ fn flag_name(word: str) -> str {
 // Say what options() refused. Name flags, never their values.
 fn usage_reason(a: Vec<str>) -> str {
     if a.is_empty() { return "missing command" }
-    let mode = if a[0] == "test" { "test-policy" } else { a[0].clone() }
+    let mode = if a[0] == "why" { "explain" } else if a[0] == "test" { "test-policy" } else { a[0].clone() }
     let i: u64 = 1
     if mode == "policy" {
         if a.len() < 2 { return "missing policy subcommand (try: bguard policy lint)" }
@@ -643,7 +666,7 @@ fn usage_reason(a: Vec<str>) -> str {
         i += 1
         if !k.starts_with("-") { return "unexpected argument for bguard $mode" }
         if !flags.contains(k) { return "unknown flag${flag_name(k)} for bguard $mode" }
-        if !seen.insert(k.clone()) && !one(k,["--policy-dir","--always-policy-dir","--ignore-off-if-env","--escalate-arg"]) { return "repeated flag $k" }
+        if !seen.insert(k.clone()) && !one(k,["--policy-dir","--always-policy-dir","--always-policy-file","--ignore-off-if-env","--escalate-arg"]) { return "repeated flag $k" }
         if one(k, ["--json","--stream","--all","--off-when-unregistered","--exit-code","--only-failures","--flag-order"]) { continue }
         if attached {
             if a[i-1][k.len()+1..].trim() == "" { return "missing value for $k" }
@@ -739,7 +762,7 @@ priv fn run_counted(a: Vec<str>, total: std.sync.Atomic<u64>, mut refused: bool)
 {
     provide { CountStdout(total) } {
         if a.len() == 1 && (a[0] == "--version" || a[0] == "-V") {
-            std.sys.Stdio.write_out("bguard 3.4.0\n") ?? { return 2 }
+            std.sys.Stdio.write_out("bguard 3.5.0\n") ?? { return 2 }
             return 0
         }
         if is_help_request(a) {
