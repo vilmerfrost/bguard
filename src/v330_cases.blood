@@ -55,20 +55,41 @@ fn diff_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { s
     bad.status == (std.sys.Exit.Code { code: 2 }) && bad.stdout.contains("\"invalid\":1")
 }
 
-fn codex_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn codex_block(raw: str, code: str, reason: str) -> bool {
+    let fields = object_fields(raw) ?? { return false }
+    fields.spans.len() == 1 && fields.spans.contains("hookSpecificOutput") &&
+        raw == expected_wire("codex",code,reason)
+}
+
+fn codex_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Invalid, std.json.Bad } {
     let file = "$root/codex.toml"
     let audit = "$root/codex.jsonl"
-    std.sys.write_text(file,"[[escalate]]\nname='review'\nmatch_commands=['publish']\n")?
-    let args: Vec<str> = ["hook","--provider","codex","--policy",file.clone(),"--audit",audit.clone()]
-    let allow = cli_fixture(args,r#"{"hook_event_name":"PreToolUse","turn_id":"turn","tool_use_id":"call","tool_name":"Bash","tool_input":{"command":"git status"}}"#,root)?
-    if !successful(allow) || allow.stdout != expected_wire("codex","","no denial matched") { return false }
-    let ask = cli_fixture(args,r#"{"tool_name":"exec_command","tool_input":{"cmd":"publish"}}"#,root)?
-    if !successful(ask) || ask.stdout != "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"escalate - host review required\"}}\n" { return false }
-    let blocked_call = cli_fixture(args,r#"{"tool_name":"shell","tool_input":{"command":["cat",".ssh/id_rsa.pub"]}}"#,root)?
-    if !successful(blocked_call) || !blocked_call.stdout.contains("\"permissionDecision\":\"deny\"") || !blocked_call.stdout.contains("secret - Argument 2") { return false }
-    let bad = cli_fixture(args,r#"{"tool_name":"Bash","tool_input":{"command":"ls","cmd":"pwd"}}"#,root)?
+    std.sys.write_text(file,"[[rules]]\nid='wait'\nmatch_cmd='pause'\naction='defer'\nreason='pending review'\n[[escalate]]\nname='review'\nmatch_commands=['publish']\n")?
+    let secret = r#"{"tool_name":"shell","tool_input":{"command":["cat",".ssh/id_rsa.pub"]}}"#
+    let reason = "Argument 2 (.ssh) is fenced or links to a protected file. Use a public example file or a managed reference."
+    for mode in ["hook","dispatch"] {
+        let args: Vec<str> = [mode.clone(),"--provider","codex","--policy",file.clone(),"--audit",audit.clone()]
+        let allow = cli_fixture(args,r#"{"hook_event_name":"PreToolUse","turn_id":"turn","tool_use_id":"call","tool_name":"Bash","tool_input":{"command":"git status"}}"#,root)?
+        if !successful(allow) || allow.stdout != "{}\n" { return false }
+        let blocked_call = cli_fixture(args,secret,root)?
+        if !successful(blocked_call) || !codex_block(blocked_call.stdout,"secret",reason) { return false }
+        let deferred = cli_fixture(args,provider_event("codex",root,"pause",false),root)?
+        if !successful(deferred) || !codex_block(deferred.stdout,"wait","pending review") { return false }
+        let ask = cli_fixture(args,r#"{"tool_name":"exec_command","tool_input":{"cmd":"publish"}}"#,root)?
+        if !successful(ask) { return false }
+        if mode == "hook" {
+            if !codex_block(ask.stdout,"escalate","host review required") { return false }
+        } else if !codex_block(ask.stdout,"dispatch_no_escalate_cmd","missing escalation command") { return false }
+        let bad = cli_fixture(args,r#"{"tool_name":"Bash","tool_input":{"command":"ls","cmd":"pwd"}}"#,root)?
+        let error = if mode == "hook" { "invalid or oversized input" } else { "invalid event" }
+        if !successful(bad) || !codex_block(bad.stdout,"event",error) { return false }
+    }
+    let check = cli_fixture(["check","--provider","codex"],secret,root)?
+    let diagnostic = object_fields(check.stdout)?
+    if check.status != (std.sys.Exit.Code { code: 2 }) || string_value(pick(diagnostic,["deny_code"])?)? != "secret" ||
+        string_value(pick(diagnostic,["reason"])?)? != reason { return false }
     let records = std.sys.Fs.read_text(audit) ?? { return false }
-    successful(bad) && bad.stdout.contains("event - invalid") && records.contains("\"action\":\"allow\"") &&
+    records.contains("\"action\":\"allow\"") && records.contains("\"action\":\"defer\"") &&
         records.contains("\"action\":\"escalate\",\"rule\":\"review\"") && records.contains("\"action\":\"deny\"") &&
         !records.contains("id_rsa") && !records.contains("publish")
 }

@@ -31,11 +31,11 @@ fn provider_event(provider: str, dir: str, value: str, file: bool) -> str {
 // Deliberately independent of the production encoder.
 fn expected_wire(provider: str, code: str, reason: str) -> str {
     let allow = code == ""
-    if provider == "claude" && allow { return "{}\n" }
+    if one(provider,["claude","codex"]) && allow { return "{}\n" }
     let action = if allow { "allow" } else { "deny" }
     let rule = if allow { "default" } else { code.clone() }
     if one(provider,["claude","droid","codex"]) {
-        let diagnostic = if allow { "" } else { "\"deny_code\":\"$code\",\"reason\":\"$reason\"," }
+        let diagnostic = if allow || provider == "codex" { "" } else { "\"deny_code\":\"$code\",\"reason\":\"$reason\"," }
         return "{${diagnostic}\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$action\",\"permissionDecisionReason\":\"$rule - $reason\"}}\n"
     }
     "{\"action\":\"$action\",\"rule\":\"$rule\",\"reason\":\"$reason\",\"deny_code\":\"$code\"}\n"

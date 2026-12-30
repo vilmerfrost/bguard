@@ -56,7 +56,9 @@ Use a [Codex PreToolUse hook](https://developers.openai.com/codex/hooks/) with a
 printf '%s\n' '{"hook_event_name":"PreToolUse","turn_id":"turn","tool_name":"Bash","tool_input":{"command":"git status"}}' | ./bguard hook --provider codex --policy example.toml
 ```
 
-The adapter accepts shell commands as strings or argument arrays, including `exec_command` with `cmd`, `shell_command`, `shell`, `local_shell` and `command`. A delivered PreToolUse allow or deny exits 0. Invalid events, deferrals and policy failures deny. Bad CLI arguments or output failures exit 2. Read `hookSpecificOutput.permissionDecision` before proceeding.
+The adapter accepts shell commands as strings or argument arrays, including `exec_command` with `cmd`, `shell_command`, `shell`, `local_shell` and `command`. A delivered PreToolUse allow or deny exits 0. Invalid events, deferrals and policy failures deny. Bad CLI arguments or output failures exit 2.
+
+With `--provider codex`, `hook` and `dispatch` print `{}` on allow. A block has only `hookSpecificOutput` at the top level. It contains `hookEventName` set to `PreToolUse`, `permissionDecision` set to `deny` and `permissionDecisionReason` with the code and explanation. Codex can ignore a denial if the response includes extra fields. Use `check --provider codex` for top-level `deny_code` and `reason` on blocks.
 
 An escalation needs host review. Codex does not enforce an `ask` decision, so the hook denies with reason `escalate - host review required` and records `action: "escalate"` and the rule in `--audit`. Use `dispatch --provider codex` with a trusted escalation command to forward the event. Direct hooks never launch a process. Telemetry uses the fixed label `hook-codex`.
 
@@ -157,7 +159,7 @@ printf '%s\n' '{"command":"git status","expected":"allow"}' > events.jsonl
 | Provider | Representative input | Decision output |
 | --- | --- | --- |
 | [Claude Code](https://code.claude.com/docs/en/hooks) | `tool_name` and `tool_input.command` or `file_path` | `{}` on passthrough, PreToolUse `permissionDecision: "deny"` on block |
-| [Codex](https://developers.openai.com/codex/hooks/) | Bash, `command`, `cmd`, or string array `argv`, optional `cwd` | PreToolUse permissionDecision |
+| [Codex](https://developers.openai.com/codex/hooks/) | Bash, `command`, `cmd`, or string array `argv`, optional `cwd` | `{}` on hook or dispatch passthrough, only `hookSpecificOutput` on a native block |
 | Antigravity | `run_command` with `CommandLine`, file tools with `Path` | action, rule and reason |
 | Muse | `tool` with nested `args.cmd` or `args.path` | action, rule and reason |
 | [Factory Droid](https://docs.factory.com/harness/hooks) | Execute or Read under `tool_input` | PreToolUse permissionDecision |
@@ -166,9 +168,9 @@ printf '%s\n' '{"command":"git status","expected":"allow"}' > events.jsonl
 | [Cursor](https://cursor.com/docs/agent/hooks) | `preToolUse` with `tool_input`, or `beforeShellExecution` with `command` | `{}` on passthrough, `permission: "deny"` with `user_message` and `agent_message` on block |
 | MCP | `tools/call` params, `mcp__server__tool` or `call_mcp_tool` with ServerName, ToolName and Arguments | action, rule and reason |
 
-For Claude Code and Cursor, a successful check prints `{}` and exits 0. This leaves approval to the host, including for `git push origin main` and edits to Git hooks or agent settings. Even a matching local `allow` rule emits no permission grant. Whether the host prompts depends on its own settings. With `check`, both `deny` and `defer` block the live call and exit 2. For a delivered decision, `hook` and `dispatch` exit 0. Codex and Droid receive a PreToolUse allow or deny. Dispatch includes top-level `deny_code` and `reason` on PreToolUse blocks. Receipt adapters return `{"action":"allow","rule":"default","reason":"no denial matched","deny_code":""}` for an ordinary allow. A deferral on these adapters returns a denial with `deferred: true`. OpenCode and generic consumers must translate the receipt into their host's approval flow. A host may use stderr for exit 2. Firewall decisions remain visible in replay and `explain`. Dispatch audit records and policy tests also distinguish escalation.
+For Claude Code and Cursor, a successful check prints `{}` and exits 0. This leaves approval to the host, including for `git push origin main` and edits to Git hooks or agent settings. Even a matching local `allow` rule emits no permission grant. Whether the host prompts depends on its own settings. With `check`, both `deny` and `defer` block the live call and exit 2. For a delivered decision, `hook` and `dispatch` exit 0. A Codex `check` reports an explicit decision for diagnostics. Droid receives a PreToolUse allow or deny. Claude Code and Droid dispatch responses include top-level `deny_code` and `reason` on blocks. Receipt adapters return `{"action":"allow","rule":"default","reason":"no denial matched","deny_code":""}` for an ordinary allow. A deferral on these adapters returns a denial with `deferred: true`. OpenCode and generic consumers must translate the receipt into their host's approval flow. A host may use stderr for exit 2. Firewall decisions remain visible in replay and `explain`. Dispatch audit records and policy tests also distinguish escalation.
 
-These are local adapter contracts tested with fixtures. The build does not install hooks or verify a live client. MCP requires a host that enforces the decision before invoking a tool. For generic output, require an explicit `action` of `allow` and exit 0. A deferred live operation is blocked. The Codex and Droid adapters still emit explicit native permissions. Configure independent approvals for them.
+These are local adapter contracts tested with fixtures. The build does not install hooks or verify a live client. MCP requires a host that enforces the decision before invoking a tool. For generic output, require an explicit `action` of `allow` and exit 0. A deferred live operation is blocked. Droid receives explicit native permissions. Configure independent approvals for Droid.
 
 The JSON parser validates each document once, including nested metadata, and compares decoded keys. It reads nested objects through byte ranges and checks ignored strings for escaped NUL without decoding their contents. An envelope encoded as a JSON string starts a separate validation pass. Distinct aliases such as `cmd` and `command` or `path` and `file_path` can carry the same value. It rejects repeated keys, conflicting aliases, ambiguous command or path fields, unknown tools, input over 1 MiB, nesting over 48 and more than 4096 keys per object. Malformed input never falls through to a default allow.
 
@@ -311,7 +313,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 112 unit tests and 82 torture checks cover seven dispatch adapters, 188 hostile cases, 48 more denial cases for nested inspection, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 32 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
+Run the commands in [AGENTS.md](AGENTS.md). The 113 unit tests and 82 torture checks cover seven dispatch adapters, 188 hostile cases, 48 more denial cases for nested inspection, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 32 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
 
 ### Cold dispatch benchmark
 

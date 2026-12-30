@@ -131,7 +131,7 @@ fn response(v: Verdict, provider: str) -> str {
 
 fn format_response(v: Verdict, provider: str, diagnostic: bool) -> str {
     // An internal allow leaves the host's approval flow intact, even for custom rules.
-    if v.action == "allow" && one(provider, ["claude","cursor"]) { return "{}" }
+    if v.action == "allow" && (one(provider, ["claude","cursor"]) || (provider == "codex" && !diagnostic)) { return "{}" }
     let decision = if v.action == "allow" { "allow" } else { "deny" }
     let label = if v.deny_code == "" { v.rule.clone() } else { v.deny_code.clone() }
     let message = std.json.encode("$label - ${v.reason}")
@@ -155,7 +155,9 @@ fn format_response(v: Verdict, provider: str, diagnostic: bool) -> str {
 }
 
 fn emit(v: Verdict, provider: str, mode: str) -> u8 needs { std.sys.Stdio } {
-    let line = format_response(v,provider,mode == "check" || mode == "dispatch")
+    // Codex rejects a hook response with extra top-level fields, even on denial.
+    let diagnostic = mode == "check" || (mode == "dispatch" && provider != "codex")
+    let line = format_response(v,provider,diagnostic)
     let sent = try std.sys.Stdio.write_out("$line\n")
     if !sent.is_ok() || (!one(mode,["hook","dispatch"]) && v.action != "allow") {
         std.sys.Stdio.eprintln("bguard blocked operation (${v.rule})")

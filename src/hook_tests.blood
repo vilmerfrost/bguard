@@ -68,3 +68,18 @@ test "defer blocks live calls without losing replay information" {
         assert response(v,"claude").contains("deny")
     }
 }
+
+test "Codex hook and dispatch emit only native PreToolUse fields" {
+    for mode in ["hook","dispatch"] {
+        provide { std.sys.Stdio.Capture } {
+            assert emit(Verdict { action: "allow" },"codex",mode) == 0
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "{}\n"
+            for action in ["deny","defer","escalate"] {
+                std.sys.Stdio.CaptureControl.clear_stdout()
+                let block = Verdict { action: action.clone(), deny_code: "review", reason: "pending" }
+                assert emit(block,"codex",mode) == 0
+                assert codex_block(std.sys.Stdio.CaptureControl.stdout_text()?,"review","pending")
+            }
+        }
+    }
+}

@@ -121,11 +121,16 @@ fn direct_cases() -> bool needs { std.sys.Process, std.os.Libc, std.sys.Clock, s
         std.sys.Stdio.CaptureControl.clear_stdout()
         if hook(o,Policy {},b) != 0 || std.sys.Stdio.CaptureControl.stdout_text()? != "{}\n" { return false }
         if std.sys.Stdio.CaptureControl.stderr_text()? != "" { return false }
-        std.sys.Stdio.CaptureControl.clear_stdout()
-        if hook(options(["check","--provider","claude"])?,p,b) != 2 { return false }
-        let diagnostic_text = std.sys.Stdio.CaptureControl.stdout_text()?
-        let diagnostic = object_fields(diagnostic_text)?
-        string_value(pick(diagnostic,["deny_code"])?)? == "protected-path" && diagnostic.spans.contains("hookSpecificOutput")
+        for provider in ["claude","codex"] {
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            if hook(options(["check","--provider",provider.clone()])?,p,b) != 2 { return false }
+            let diagnostic_text = std.sys.Stdio.CaptureControl.stdout_text()?
+            let diagnostic = object_fields(diagnostic_text)?
+            if string_value(pick(diagnostic,["deny_code"])?)? != "protected-path" ||
+                string_value(pick(diagnostic,["reason"])?)? != "Protected file" ||
+                !diagnostic.spans.contains("hookSpecificOutput") { return false }
+        }
+        true
     }
 }
 
@@ -165,7 +170,7 @@ test "deny codes survive receipt serialization" {
     provide { std.sys.Host } { assert code_cases()? }
 }
 
-test "direct Claude decisions use a separate exit contract" {
+test "direct Claude decisions and Claude and Codex check diagnostics" {
     provide { std.sys.Host, std.os.Libc } {
         assert direct_cases()?
         assert (try options(["hook","--provider","cursor"])).is_err()
