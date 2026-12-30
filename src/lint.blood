@@ -1,0 +1,363 @@
+namespace bguard
+
+@derive(std.Json)
+pub struct LintFinding {
+    code: str = "",
+    severity: str = "",
+    rule_id: str = "",
+    policy_file: str = "",
+    policy_line: u64 = 0,
+    message: str = "",
+    suggestion: str = "",
+}
+
+@derive(std.Json)
+pub struct LintReport {
+    policy_loaded: bool = false,
+    rules: u64 = 0,
+    tests: u64 = 0,
+    findings: Vec<LintFinding> = [],
+    errors: u64 = 0,
+    warnings: u64 = 0,
+    ok: bool = true,
+}
+
+fn subset_str(sub: Vec<str>, sup: Vec<str>) -> bool {
+    if sup.is_empty() { return true }
+    if sub.is_empty() { return false }
+    for item in sub {
+        if !sup.contains(item) { return false }
+    }
+    true
+}
+
+fn rule_cmds(r: Rule) -> Vec<str> {
+    let out = r.match_cmds.clone()
+    if r.cmd != "" && !out.contains(r.cmd) { out.push(r.cmd.clone()) }
+    out
+}
+
+fn rule_args(r: Rule) -> Vec<str> {
+    let out = r.match_args_any.clone()
+    if r.arg != "" && !out.contains(r.arg) { out.push(r.arg.clone()) }
+    out
+}
+
+fn action_shadows(earlier: str, later: str) -> bool {
+    if earlier == "deny" { return true }
+    if earlier == "defer" { return later == "defer" || later == "allow" }
+    earlier == "allow" && later == "allow"
+}
+
+fn same_env_conditions(a: Rule, b: Rule) -> bool {
+    if a.require_file != "" && a.require_file != b.require_file { return false }
+    if a.deny_if_file_exists != "" && a.deny_if_file_exists != b.deny_if_file_exists { return false }
+    if a.deny_if_dir_nonempty != "" && a.deny_if_dir_nonempty != b.deny_if_dir_nonempty { return false }
+    if a.require_env != "" && a.require_env != b.require_env { return false }
+    if !a.deny_if_env_equals.is_empty() && a.deny_if_env_equals != b.deny_if_env_equals { return false }
+    if a.exec != "" && a.exec != b.exec { return false }
+    if a.match_exec_sha256 != "" && a.match_exec_sha256 != b.match_exec_sha256 { return false }
+    if a.require_exec_outside_cwd && !b.require_exec_outside_cwd { return false }
+    if !a.allow_secret_globs.is_empty() { return false }
+    true
+}
+
+fn rule_subsumes(a: Rule, b: Rule) -> bool {
+    if !same_env_conditions(a, b) { return false }
+    if !subset_str(b.tools, a.tools) { return false }
+    if !subset_str(rule_cmds(b), rule_cmds(a)) { return false }
+    if !subset_str(rule_args(b), rule_args(a)) { return false }
+    if !subset_str(b.match_args_globs, a.match_args_globs) { return false }
+    if !subset_str(b.match_cmd_globs, a.match_cmd_globs) { return false }
+    if !a.match_raw_contains.is_empty() {
+        for needle in a.match_raw_contains {
+            if !b.match_raw_contains.contains(needle) { return false }
+        }
+    }
+    if !subset_str(b.match_raw_globs, a.match_raw_globs) { return false }
+    if !subset_str(b.globs, a.globs) { return false }
+    if !subset_str(b.match_write_targets, a.match_write_targets) { return false }
+    if !a.unless_args_any.is_empty() {
+        for ex in a.unless_args_any {
+            if !b.unless_args_any.contains(ex) { return false }
+        }
+    }
+    if !a.unless_exec_globs.is_empty() {
+        for ex in a.unless_exec_globs {
+            if !b.unless_exec_globs.contains(ex) { return false }
+        }
+    }
+    if a.stdin_from_pipe.is_some() && a.stdin_from_pipe != b.stdin_from_pipe { return false }
+    if a.stdout_to_pipe.is_some() && a.stdout_to_pipe != b.stdout_to_pipe { return false }
+    if a.stdout_redirected_to_file.is_some() && a.stdout_redirected_to_file != b.stdout_redirected_to_file { return false }
+    if a.stderr_redirected_to_file.is_some() && a.stderr_redirected_to_file != b.stderr_redirected_to_file { return false }
+    if a.has_file_operands.is_some() && a.has_file_operands != b.has_file_operands { return false }
+    if !a.flag_names.is_empty() {
+        if b.flag_names.is_empty() { return false }
+        for f in a.flag_names { if !b.flag_names.contains(f) { return false } }
+        if a.flag_allowed_values != b.flag_allowed_values { return false }
+        if a.max_flag_occurrences != b.max_flag_occurrences { return false }
+    }
+    true
+}
+
+fn looks_like_flag_value(token: str) -> bool {
+    if token.starts_with("-") { return false }
+    if one(token, ["auto", "true", "false", "on", "off", "all", "none", "fast", "safe"]) { return true }
+    if token.is_empty() { return false }
+    for i in 0..token.len() {
+        if digit(token.byte(i)) >= 10 { return false }
+    }
+    true
+}
+
+fn has_interior_wildcard(glob: str) -> bool {
+    let start: u64 = 0
+    let end = glob.len()
+    while start < end && glob.byte(start) == '*' { start += 1 }
+    while end > start && glob.byte(end - 1) == '*' { end -= 1 }
+    if start >= end { return false }
+    glob[start..end].contains("*")
+}
+
+fn check_cross_flag_leaks(r: Rule, mut findings: Vec<LintFinding>) {
+    if !r.unless_args_any.is_empty() && r.flag_names.is_empty() {
+        let has_val = for ex in r.unless_args_any { if looks_like_flag_value(ex) { break true } } else { false }
+        let has_flag_context = for w in r.match_args_any { if w.starts_with("-") { break true } } else { false }
+        if has_val || (has_flag_context && !r.unless_args_any.is_empty()) || !r.match_args_globs.is_empty() {
+            findings.push(LintFinding {
+                code: "cross_flag_leak",
+                severity: "warning",
+                rule_id: r.id.clone(),
+                policy_file: r.source_file.clone(),
+                policy_line: r.source_line,
+                message: "rule ${r.id} uses unless_args_any without flag binding; an unrelated flag value can bypass or leak across flags",
+                suggestion: "Replace unless_args_any with typed flag_names + flag_allowed_values (and optional flag_forms).",
+            })
+        }
+    }
+    for glob in r.match_raw_globs {
+        if has_interior_wildcard(glob) || glob.contains(">") || glob.contains("|") {
+            findings.push(LintFinding {
+                code: "cross_flag_leak",
+                severity: "warning",
+                rule_id: r.id.clone(),
+                policy_file: r.source_file.clone(),
+                policy_line: r.source_line,
+                message: "rule ${r.id} uses broad match_raw_globs pattern that can span across unrelated flags, arguments, or streams",
+                suggestion: "Use typed flag_names, has_file_operands, stdin_from_pipe, or stdout_redirected_to_file instead of broad raw globs.",
+            })
+            break
+        }
+    }
+}
+
+fn check_wildcard_boundaries(r: Rule, mut findings: Vec<LintFinding>) {
+    if !r.match_write_targets.is_empty() {
+        let has_rel_all = r.match_write_targets.contains("**") || r.match_write_targets.contains("**/*")
+        let has_abs_all = r.match_write_targets.contains("/**") || r.match_write_targets.contains("/**/*")
+        if has_rel_all && !has_abs_all {
+            findings.push(LintFinding {
+                code: "wildcard_boundary",
+                severity: "warning",
+                rule_id: r.id.clone(),
+                policy_file: r.source_file.clone(),
+                policy_line: r.source_line,
+                message: "rule ${r.id} has match_write_targets containing \"**\" without \"/**\", which misses absolute paths outside cwd",
+                suggestion: "Include \"/**\" alongside \"**\" or narrow match_write_targets to explicit directories.",
+            })
+        } else if r.match_write_targets.contains("*") {
+            findings.push(LintFinding {
+                code: "wildcard_boundary",
+                severity: "warning",
+                rule_id: r.id.clone(),
+                policy_file: r.source_file.clone(),
+                policy_line: r.source_line,
+                message: "rule ${r.id} uses bare \"*\" in match_write_targets, which only matches direct children of cwd",
+                suggestion: "Use a directory glob like \"dir/**\" or include \"/**\" for recursive matching.",
+            })
+        }
+    }
+    if !r.globs.is_empty() {
+        let has_rel_all = r.globs.contains("**") || r.globs.contains("**/*")
+        let has_abs_all = r.globs.contains("/**") || r.globs.contains("/**/*")
+        if has_rel_all && !has_abs_all {
+            findings.push(LintFinding {
+                code: "wildcard_boundary",
+                severity: "warning",
+                rule_id: r.id.clone(),
+                policy_file: r.source_file.clone(),
+                policy_line: r.source_line,
+                message: "rule ${r.id} has match_path_globs containing \"**\" without \"/**\"",
+                suggestion: "Include \"/**\" alongside \"**\" or narrow match_path_globs to explicit directories.",
+            })
+        }
+    }
+}
+
+fn lint_policy(p: Policy) -> LintReport needs { std.sys.Fs, std.sys.Env } {
+    let findings = Vec.new<LintFinding>()
+    // 1. Rule shadowing.
+    for j in 0..p.rules.len() {
+        let b = p.rules[j]
+        for i in 0..j {
+            let a = p.rules[i]
+            if action_shadows(a.action, b.action) && rule_subsumes(a, b) {
+                findings.push(LintFinding {
+                    code: "rule_shadowed",
+                    severity: "error",
+                    rule_id: b.id.clone(),
+                    policy_file: b.source_file.clone(),
+                    policy_line: b.source_line,
+                    message: "rule ${b.id} (${b.action}) is completely shadowed by earlier rule ${a.id} (${a.action})",
+                    suggestion: "Move ${b.id} ahead of ${a.id}, narrow ${a.id}, or remove the redundant rule.",
+                })
+                break
+            }
+        }
+    }
+    // 2. Untested rules.
+    let covered = Set.new<str>()
+    for e in p.cases {
+        let v = route(e, p)
+        if v.rule != "" && v.rule != "default" { covered.insert(v.rule.clone()) }
+        if v.escalate && v.escalate_rule != "" { covered.insert(v.escalate_rule.clone()) }
+    }
+    for r in p.rules {
+        if !covered.contains(r.id) {
+            findings.push(LintFinding {
+                code: "untested_rule",
+                severity: "warning",
+                rule_id: r.id.clone(),
+                policy_file: r.source_file.clone(),
+                policy_line: r.source_line,
+                message: "rule ${r.id} has zero [[tests]] cases covering it",
+                suggestion: "Add a [[tests]] case exercising ${r.id} with expect_rule = \"${r.id}\".",
+            })
+        }
+    }
+    // 3 & 4. Cross-flag leaks and wildcard boundary traps.
+    for r in p.rules {
+        check_cross_flag_leaks(r, mut findings)
+        check_wildcard_boundaries(r, mut findings)
+    }
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    for f in findings {
+        if f.severity == "error" { errors += 1 } else { warnings += 1 }
+    }
+    LintReport {
+        policy_loaded: p.loaded,
+        rules: p.rules.len(),
+        tests: p.cases.len(),
+        ok: findings.is_empty(),
+        findings,
+        errors,
+        warnings,
+    }
+}
+
+fn run_policy_lint(o: Options, p: Policy) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let report = lint_policy(p)
+    if o.json {
+        std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    } else {
+        for f in report.findings {
+            let loc = if f.policy_file != "" {
+                if f.policy_line > 0 { " at ${f.policy_file}:${f.policy_line}" } else { " at ${f.policy_file}" }
+            } else { "" }
+            std.sys.Stdio.write_out("[${f.severity}] ${f.code} (rule=${f.rule_id}$loc): ${f.message}\n  suggestion: ${f.suggestion}\n")?
+        }
+        std.sys.Stdio.write_out("rules=${report.rules} tests=${report.tests} findings=${report.findings.len()} errors=${report.errors} warnings=${report.warnings}\n")?
+    }
+    if report.ok { 0 } else { 1 }
+}
+
+fn case_matches_filter(e: ToolEvent, filter: str) -> bool {
+    if filter == "" { return true }
+    let has_glob = filter.contains("*") || filter.contains("?")
+    for field in [e.name.clone(), e.command.clone(), e.file_path.clone(), e.expect_rule.clone()] {
+        if field == "" { continue }
+        if has_glob {
+            if text_glob(filter, field) { return true }
+        } else if field.contains(filter) { return true }
+    }
+    false
+}
+
+fn shell_quote_word(w: str) -> str {
+    let safe = !w.is_empty()
+    for i in 0..w.len() {
+        let b = w.byte(i)
+        if !(ident_byte(b, false) || b == '-' || b == '/' || b == '.' || b == '=' || b == ':' || b == '+' || b == '@' || b == ',') {
+            safe = false
+            break
+        }
+    }
+    if safe { return w.clone() }
+    let escaped = w.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+fn join_shell_words(words: Vec<str>) -> str {
+    let parts = [shell_quote_word(w) for w in words]
+    std.text.join(parts, " ")
+}
+
+// Generate argument-order permutations for multi-flag single commands so
+// test-policy --flag-order catches cross-flag leaks and order dependence.
+fn flag_order_permutations(cmd: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cmds = parse_shell(cmd) ?? { return out }
+    if cmds.len() != 1 { return out }
+    let c = cmds[0]
+    if c.dynamic || !c.redirects.is_empty() || !c.wrappers.is_empty() || !c.assignments.is_empty() || c.argv.len() < 4 {
+        return out
+    }
+    let a = c.argv
+    let prefix_end: u64 = 1
+    if prefix_end < a.len() && !a[prefix_end].starts_with("-") && prefix_end + 1 < a.len() && a[prefix_end + 1].starts_with("-") {
+        prefix_end = 2
+    }
+    let groups = Vec.new<Vec<str>>()
+    let i = prefix_end
+    while i < a.len() {
+        let w = a[i]
+        if w == "--" || !w.starts_with("-") || w == "-" { break }
+        if w.contains("=") {
+            groups.push([w.clone()])
+            i += 1
+        } else if i + 1 < a.len() && !a[i + 1].starts_with("-") {
+            groups.push([w.clone(), a[i + 1].clone()])
+            i += 2
+        } else {
+            groups.push([w.clone()])
+            i += 1
+        }
+    }
+    if groups.len() < 2 { return out }
+    let prefix = a.slice(0, prefix_end)
+    let suffix = a.slice(i, a.len())
+    // Permutation 1: reversed option groups.
+    let rev_words = prefix.clone()
+    let k = groups.len()
+    while k > 0 {
+        k -= 1
+        for tok in groups[k] { rev_words.push(tok.clone()) }
+    }
+    for tok in suffix { rev_words.push(tok.clone()) }
+    let rev_cmd = join_shell_words(rev_words)
+    if rev_cmd != cmd { out.push(rev_cmd) }
+    // Permutation 2: rotate first option group to the end (when >= 3 groups).
+    if groups.len() >= 3 {
+        let rot_words = prefix.clone()
+        for g in 1..groups.len() {
+            for tok in groups[g] { rot_words.push(tok.clone()) }
+        }
+        for tok in groups[0] { rot_words.push(tok.clone()) }
+        for tok in suffix { rot_words.push(tok.clone()) }
+        let rot_cmd = join_shell_words(rot_words)
+        if rot_cmd != cmd && !out.contains(rot_cmd) { out.push(rot_cmd) }
+    }
+    out
+}

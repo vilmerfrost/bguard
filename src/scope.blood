@@ -219,14 +219,45 @@ fn scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env
     p
 }
 
-fn combined_dirs(always: Vec<str>, scoped: Vec<str>) -> Vec<str> {
-    let dirs = always.clone()
-    for d in scoped { dirs.push(d.clone()) }
-    dirs
+fn record_skipped_layers(mut p: Policy, o: Options) needs { std.sys.Fs } {
+    if o.policy != "" {
+        let exists = std.sys.Fs.exists(o.policy) ?? false
+        p.layers.push(PolicyLayer {
+            scope: "global",
+            source: base_name(o.policy),
+            status: if exists { "skipped" } else { "skipped_missing" },
+            rules: 0,
+            escalations: 0,
+        })
+    }
+    for dir in o.policy_dirs {
+        let exists = std.sys.Fs.exists(dir) ?? false
+        p.layers.push(PolicyLayer {
+            scope: "global",
+            source: base_name(dir),
+            status: if exists { "skipped" } else { "skipped_missing" },
+            rules: 0,
+            escalations: 0,
+        })
+    }
+}
+
+fn load_layered_policies(path: str, always_dirs: Vec<str>, global_dirs: Vec<str>, project_dirs: Vec<str>) -> Policy needs { std.sys.Fs } fails { Invalid } {
+    if always_dirs.is_empty() && global_dirs.is_empty() && project_dirs.is_empty() {
+        return load_policy_scoped(path, "global")?
+    }
+    let p = if path == "" { Policy {} } else { load_policy_scoped(path, "global")? }
+    let ids = Set.new<str>()
+    for r in p.rules { ids.insert(r.id.clone()) }
+    for r in p.escalations { ids.insert(r.name.clone()) }
+    for dir in always_dirs { append_directory_scoped(mut p, mut ids, dir, "always")? }
+    for dir in global_dirs { append_directory_scoped(mut p, mut ids, dir, "global")? }
+    for dir in project_dirs { append_directory_scoped(mut p, mut ids, dir, "project")? }
+    p
 }
 
 fn load_scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
-    if o.state == "" { return load_policies(o.policy,combined_dirs(o.always_policy_dirs,o.policy_dirs))? }
+    if o.state == "" { return load_layered_policies(o.policy, o.always_policy_dirs, o.policy_dirs, [])? }
     let here = repo_scope(o.state,cwd)
     let status = here.status
     let project = RepoScope {}
@@ -238,24 +269,27 @@ fn load_scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sy
     }
     if force_policy(o) { status = Scope.On }
     if status is .Off || (o.off_when_unregistered && status is .Unregistered) {
-        if o.always_policy_dirs.is_empty() {
-            return Policy { off: true, scope: scope_name(status) }
+        let policy = if o.always_policy_dirs.is_empty() {
+            Policy { off: true, scope: scope_name(status) }
+        } else {
+            let loaded = load_layered_policies("", o.always_policy_dirs, [], [])?
+            loaded.off = true
+            loaded.scope = scope_name(status)
+            loaded
         }
-        let policy = load_policies("",o.always_policy_dirs)?
-        policy.off = true
-        policy.scope = scope_name(status)
+        record_skipped_layers(mut policy, o)
         return policy
     }
-    let dirs = combined_dirs(o.always_policy_dirs,o.policy_dirs)
+    let project_dirs = Vec.new<str>()
     // Preserve legacy basename lookup unless the caller opted into registration checks.
     if !o.off_when_unregistered || !(here.status is .Unregistered) {
-        local_policy(mut dirs,o.state,here.root)?
+        local_policy(mut project_dirs,o.state,here.root)?
     }
     if o.off_when_unregistered && project.root != here.root &&
         (project.status is .On || project.status is .Unresolved) {
-        local_policy(mut dirs,o.state,project.root)?
+        local_policy(mut project_dirs,o.state,project.root)?
     }
-    let policy = load_policies(o.policy,dirs)?
+    let policy = load_layered_policies(o.policy, o.always_policy_dirs, o.policy_dirs, project_dirs)?
     policy.scope = scope_name(status)
     policy
 }

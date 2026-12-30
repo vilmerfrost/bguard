@@ -1,4 +1,4 @@
-# bguard v3.3.0
+# bguard v3.4.0
 
 ## Quick start for agents
 
@@ -24,11 +24,12 @@ A local PreToolUse command and intent firewall for macOS and Linux. The CLI, par
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.2.0](https://github.com/vilmerfrost/btelemetry/tree/ad4e056526c23d89d77528fbc64b3ecd3861dc85).
+The CLI uses [btelemetry 0.3.0](https://github.com/vilmerfrost/btelemetry/tree/7413c5be3e5b10a1e6b2d0ff9198384b9e3df95c).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
-stdout bytes, estimated tokens and exit code. It omits arguments, full paths and
+stdout bytes, estimated tokens, exit code and structured outcome (`refused` on
+policy or firewall denials). It omits arguments, full paths and
 output content. An escalated child inherits stdout. Its writes are excluded from the guard’s byte count.
 
 Run `bloodtools stats --tool bguard` to read the local log. It defaults to
@@ -39,7 +40,7 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-Install Blood 0.0.28 and a C11 compiler. `package.lock` pins [bsafe 0.2.0](https://github.com/vilmerfrost/bsafe/tree/839f35092bdcdc82355c5e0a6dfef49075e0d879) with only the `.Fs` capability and the compiler's `toml` package.
+Install Blood 0.0.28 and a C11 compiler. `package.lock` pins [bsafe 0.3.0](https://github.com/vilmerfrost/bsafe/tree/c8af70e396b0876317fa2bc334c0d1095e1dc877) with only the `.Fs` capability and the compiler's `toml` package.
 
 ```sh
 blood pkg fetch
@@ -101,7 +102,7 @@ printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' |
 
 Dispatch reads at most 1,048,576 bytes, normalizes the event and resolves its scope before loading policy. An invalid event, policy error, `--audit` failure, denial or deferral returns a provider denial and exit 0. An allowed event with no matching escalation prints the provider's allow response and exits 0. Both paths run entirely in Blood without starting a child.
 
-Only the first matching `[[escalate]]` launches the fallback. Each `--escalate-arg` supplies one literal argument in order. The command runs directly with the original stdin bytes and inherits the environment with `BGUARD_DISPATCHED=1` and `BGUARD_VERSION=3.3.0` set for the child. These replace stale values. The child environment must be valid UTF-8. Its stdout, stderr and exit code pass through unchanged. The fallback must implement the host's decision contract. A match without a command returns a deny with `dispatch_no_escalate_cmd`. A launch failure returns a deny with `dispatch_escalate_failed`. Both exit 0. Use `--audit FILE.jsonl` for the local decision. An escalation records the selected rule before launch. A failed launch adds a denial.
+Only the first matching `[[escalate]]` launches the fallback. Each `--escalate-arg` supplies one literal argument in order. The command runs directly with the original stdin bytes and inherits the environment with `BGUARD_DISPATCHED=1` and `BGUARD_VERSION=3.4.0` set for the child. These replace stale values. The child environment must be valid UTF-8. Its stdout, stderr and exit code pass through unchanged. The fallback must implement the host's decision contract. A match without a command returns a deny with `dispatch_no_escalate_cmd`. A launch failure returns a deny with `dispatch_escalate_failed`. Both exit 0. Use `--audit FILE.jsonl` for the local decision. An escalation records the selected rule before launch. A failed launch adds a denial.
 
 ```toml
 [[escalate]]
@@ -133,9 +134,10 @@ Both filesystem conditions expand `~`, `$HOME` and `${HOME}` using `HOME` and re
 ./bguard --version
 printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' |
   ./bguard check --provider claude --json
-./bguard explain --cmd "timeout 5 git status" --json
+./bguard explain --exit-code --cmd "timeout 5 git status" --json
 ./bguard explain --file README.md
-./bguard test-policy example.toml --json
+./bguard policy lint example.toml --json
+./bguard test-policy example.toml --flag-order --json
 printf '%s\n' '{"command":"git status","expected":"allow"}' > events.jsonl
 ./bguard replay --policy example.toml --log events.jsonl --json
 ./bguard diff-policy old.toml new.toml --log events.jsonl --json
@@ -144,10 +146,11 @@ printf '%s\n' '{"command":"git status","expected":"allow"}' > events.jsonl
 
 * `check` reads one UTF-8 JSON object from stdin. It always emits JSON. Only an internal `allow` exits 0. For Claude Code, Codex and Cursor this means passthrough. A deny, defer, bad option, invalid policy, unreadable input or unsafe audit destination exits 2. `--json` is optional here. Input errors distinguish malformed JSON, invalid encoding, the 1 MiB limit, conflicting aliases and unknown or incompatible tools without quoting the input.
 * `check --stream` keeps one process open. Send exactly one JSON object per line, terminated by LF. Read one decision before dispatching that event. A truncated final line is denied. Exit 2 at EOF indicates at least one blocked record. The process loads policy once. Restart it after editing policy. A stream client must enforce every response independently.
-* `hook` and `dispatch` accept `--audit-log PATH` for best-effort JSONL on native denials, deferrals and direct Codex hook escalations. Each record contains `ts` (Unix nanoseconds), `hook`, `code`, `decision`, `tool`, `target`, `cwd` and `reason`. The target is a file path, a known program name or `command`. No raw arguments or file contents are recorded. Use a private, trusted directory and public policy reasons. Each record uses one append write to a single-link regular file with mode 0600. Logging errors leave the decision unchanged.
-* `check --audit FILE.jsonl` appends the action, rule, denial code and reason under a nonblocking lock. It refuses final symlinks, nonregular files, multiple hard links and redirected parent directories. Use a private, canonical, trusted directory. File creation requests mode 0600. Reasons come from policy, so keep them public. Receipts omit raw event data and cannot serve as replay input.
-* `explain` accepts `--cmd`, `--file` or both. Add `--tool NAME` to select the tool. Use `bguard explain --cwd ./worktree --cmd 'git status'` to simulate another checkout. Text shows compact argument lists and `code=…` when the denial code differs from the rule. Text and JSON include `escalate` and `escalate_rule` alongside the firewall decision. Add `--json` for the command list with nesting depth, wrappers, assignments, redirections and operators. The trace can disclose arguments. Keep it local. Syntax errors return a deny with no partial parse.
-* `test FILE` is an alias for `test-policy FILE`.
+* `hook` and `dispatch` accept `--audit-log PATH` for best-effort JSONL on native denials, deferrals and direct Codex hook escalations. Each record contains `ts` (Unix nanoseconds), `hook`, `code`, `decision`, `tool`, `target`, `cwd`, `reason`, `rule_id`, `policy_file`, `policy_line`, `scope`, `cause`, `replacement` and a redacted `explain_cmd`. The target is a file path, a known program name or `command`. No raw arguments or file contents are recorded. Use a private, trusted directory and public policy reasons. Each record uses one append write to a single-link regular file with mode 0600. Logging errors leave the decision unchanged.
+* `check --audit FILE.jsonl` appends the action, rule, denial code, reason and diagnostic fields (`rule_id`, `policy_file`, `policy_line`, `scope`, `cause`, `replacement`, `explain_cmd`) under a nonblocking lock. It refuses final symlinks, nonregular files, multiple hard links and redirected parent directories. Use a private, canonical, trusted directory. File creation requests mode 0600. Reasons come from policy, so keep them public. Receipts omit raw event data and cannot serve as replay input.
+* `explain` accepts `--cmd`, `--file` or both, plus `--exit-code` for explicit preflight checks without execution. Add `--tool NAME` to select the tool. Use `bguard explain --cwd ./worktree --cmd 'git status'` to simulate another checkout. Text shows compact argument lists, policy layers (`always`, `global`, `project`, including `empty` and `skipped` layers) and denial diagnostics (`rule_id`, `policy_file:policy_line`, `scope`, `cause`, `replacement`, `explain_cmd`). JSON adds `always_policy_loaded` and `policy_layers` alongside `policy_loaded`, `scope_off`, `scope`, `escalate` and `escalate_rule`. Missing configured policy files or directories are explicitly disclosed. The trace can disclose arguments. Keep it local. Syntax errors return a deny with no partial parse.
+* `policy lint [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--json]` statically flags rule shadowing (`rule_shadowed`), untested rules (`untested_rule`), cross-flag leak risks (`cross_flag_leak`, e.g., `unless_args_any` value leaks or broad interior-wildcard raw globs), and wildcard boundary traps (`wildcard_boundary`, e.g., `match_write_targets = ["**"]` without `"/**"`). Exit 0 clean, 1 findings reported, 2 invalid arguments or unreadable policy.
+* `test-policy` accepts `--filter PATTERN`, `--rule ID`, `--only-failures` and `--flag-order` (which automatically tests argument-order permutations for multi-flag commands). `test FILE` is an alias for `test-policy FILE`. Every subcommand provides mode-specific `--help`.
 * `diff-policy OLD NEW --log EVENTS.jsonl [--json]` compares two policy files using the same routing as dispatch. It never forwards an event. Supply trusted original provider events, one per line. Neither redacted receipt format contains enough data to reconstruct events. Run in the intended environment because paths, markers and environment predicates use current state.
 * Only changes between `allow`, `deny`, `defer` and `escalate` appear. Text and JSON identify the one-based log line and old and new decisions. A rule or reason change alone produces no entry. JSON includes `flips`, `total`, `changed`, `unchanged`, `invalid` and `elapsed_ns`. Blank lines keep their line numbers and do not count as events. Exit 0 includes changed verdicts. Invalid records, empty input and load errors exit 2.
 * `replay` reads a trusted JSONL file into memory. Each line contains a provider event with optional `expected` set to `allow`, `deny` or `defer`. Blank lines are ignored. Invalid records count as invalid and denied. The output includes counts, mismatches and elapsed nanoseconds including log I/O. Use bounded files. Both replay and `test-policy` exit 0 on success, 1 on mismatches and 2 for invalid input or an empty run.
@@ -265,9 +268,11 @@ Each field accepts a nonempty string array. Alternatives within one field are OR
 | `unless_args_any` | `["build","--config"]` skips the invocation on an argument or flag match. |
 | `unless_exec_globs` | `["infra/test/*.test.sh"]` skips matching resolved scripts or executables. |
 | `match_write_targets` | `["~/.config/app/**","$HOME/.local/share/tool/**"]` checks mutation paths, including output redirects. |
-| `flag_names`, `flag_allowed_values` | Paired arrays (`flag_names = ["--jobs","-j"]`, `flag_allowed_values = ["auto","1","2"]`) that match when any named flag receives a value outside the allowed list across separate (`--jobs 7`), equals (`--jobs=7`) and attached short (`-j7`) forms, without leaking across unrelated flags. |
-| `stdin_from_pipe` | Boolean (`true` or `false`) matching whether the command's stdin comes from a pipe (`|` or `|&`, not overridden by `<`), distinguishing `git status | grep README.md` from `grep README.md file.txt`. |
-| `stdout_redirected_to_file` | Boolean (`true` or `false`) matching whether stdout (`>`, `>>`, `>|`, `1>`, `&>`, `&>>`, `>& file`, `1<>`) is redirected to a file rather than a pipe or descriptor duplication (`2>`, `1>&2`, `>&2`). |
+| `flag_names`, `flag_allowed_values`, `flag_forms`, `max_flag_occurrences` | Typed flag matchers (`flag_names = ["--jobs","-j"]`, `flag_allowed_values = ["auto","1","2"]`, optional `flag_forms = ["separate","equals","attached"]`, optional `max_flag_occurrences = 20`) that bind values and occurrence counts to the named flags without leaking across unrelated flags. |
+| `has_file_operands` | Boolean (`true` or `false`) distinguishing direct file invocations (`grep foo file.py`, `rg foo src/`) from piped or pattern-only invocations (`git status \| grep foo.py`). |
+| `stdin_from_pipe`, `stdout_to_pipe` | Booleans (`true` or `false`) matching whether the command reads stdin from or writes stdout to a pipe (`\|` or `\|&`). |
+| `stdout_redirected_to_file`, `stderr_redirected_to_file`, `ignore_dev_null` | Stream-aware redirection predicates distinguishing stdout overwrites (`>`, `>>`, `>\|`, `1>`, `&>`) from stderr (`2>`) and descriptor duplication (`2>&1`); set `ignore_dev_null = true` to treat `/dev/null` discards as non-file targets. |
+| `cause`, `replacement` | Optional explicit classification (`blood_first`, `flag_limit`, `redirect_write`, etc.) and contextual replacement command surfaced in denials alongside auto-derived defaults. |
 
 Text patterns support `*` and `?`. Path patterns use `*` within a component and `**` across directories. Bare command names match by basename. They never inherit a path exception from a same-named file in the checkout. Use `--tool Write --file PATH` to simulate a write with explain. Write, Edit, MultiEdit, NotebookEdit and their supported provider aliases count as mutations. Shell output redirects include `>`, `>>`, `>|`, `&>` and `&>>`. The selector recognizes `rm`, `cp`, `mv`, `ln`, `rsync`, `tee`, `touch`, `mkdir`, `rmdir`, `unlink`, `truncate`, `sed -i`, `chmod`, `chown` and `install`. Copying into a directory also checks each source's name there. Moving a parent directory, or `rm -r`, `chmod -R` and `chown -R` on it, counts as a write to the protected path below it. A read with `cat`, `head` or `ls` alone does not count.
 
@@ -318,7 +323,7 @@ Each `[[tests]]` takes `cmd` or `file`, optional `tool`, `cwd` and `name`, and a
 
 ## Verification
 
-Run the commands in [AGENTS.md](AGENTS.md). The 113 unit tests and 82 torture checks cover seven dispatch adapters, 188 hostile cases, 48 more denial cases for nested inspection, 3,163 mutations, everyday commands, scoped key arguments, directory layering and dispatch. The Zero-Friction Everyday Dev Suite pairs routine commands with separate checks for the exact Group A denial codes. [example.toml](example.toml) contains 32 policy cases. The synthetic dispatch tests check exact responses, exit codes, untouched escalation streams, off mode and local policy loading. They do not connect to live hosts.
+Run the commands in [AGENTS.md](AGENTS.md). All unit tests, torture checks and auto-counted [example.toml](example.toml) policy cases must pass with zero failures, zero lint findings and zero `bsynth` hazards. The suite covers seven dispatch adapters, 188 hostile vectors, 48 nested-inspection denial cases, 3,163 mutations, everyday commands, scoped key arguments, directory layering, typed flag/stream/operand matchers, always-on policy layers, denial diagnostics, `policy lint`, filtered `test-policy` with `--flag-order` permutations, and the Gauntlet replay regression pack. The synthetic dispatch tests check exact wire contracts, exit codes, untouched escalation streams, off mode and local policy loading without connecting to live hosts.
 
 ### Cold dispatch benchmark
 

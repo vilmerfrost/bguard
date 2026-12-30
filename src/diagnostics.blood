@@ -1,0 +1,375 @@
+namespace bguard
+
+@derive(std.Json)
+pub struct PolicyLayer {
+    scope: str = "",
+    source: str = "",
+    status: str = "",
+    rules: u64 = 0,
+    escalations: u64 = 0,
+}
+
+fn classify_rule_cause(r: Rule, e: ToolEvent) -> str {
+    if r.cause != "" { return r.cause.clone() }
+    if !r.flag_names.is_empty() { return "flag_limit" }
+    if r.stdout_redirected_to_file == .Some(true) || r.stderr_redirected_to_file == .Some(true) {
+        return "redirect_write"
+    }
+    if !r.match_write_targets.is_empty() {
+        if e.command != "" { return "redirect_write" }
+        return "protected_path"
+    }
+    if !r.globs.is_empty() { return "protected_path" }
+    if r.stdin_from_pipe.is_some() || r.has_file_operands.is_some() || r.stdout_to_pipe.is_some() {
+        return "blood_first"
+    }
+    if r.deny_code.contains("blood") || r.id.contains("blood") || r.id.contains("bcode") ||
+        r.id.contains("bedit") || r.id.contains("btest") || r.id.contains("bgit") ||
+        r.reason.contains("bcode") || r.reason.contains("bedit") || r.reason.contains("btest") ||
+        r.reason.contains("bgit") || r.reason.contains("bjq") {
+        return "blood_first"
+    }
+    "policy_rule"
+}
+
+fn classify_builtin_cause(code: str) -> str {
+    match code {
+        "secret" => "secret_fence",
+        "git-push" => "destructive_git",
+        "destructive" => "destructive_fs",
+        "gh-secret" => "credential_access",
+        "admin-merge" => "protected_branch",
+        "syntax" => "shell_syntax",
+        "policy" => "policy_error",
+        "event" => "invalid_event",
+        "usage" => "invalid_usage",
+        "audit" => "audit_error",
+        "cwd" => "unsafe_cwd",
+        "predicate" => "predicate_error",
+        "escalate" => "escalation_required",
+        _ => "policy_rule",
+    }
+}
+
+fn blocked_program(v: Verdict, e: ToolEvent) -> str {
+    for c in v.commands {
+        let at = command_index(c.argv)
+        if at < c.argv.len() {
+            let name = folded_name(program_name(c.argv, at))
+            if name != "" { return name }
+        }
+    }
+    if e.command != "" {
+        let trimmed = e.command.trim()
+        let end = std.text.find_byte_in(trimmed, 0, trimmed.len(), ' ')
+        if end > 0 { return folded_name(trimmed[..end].clone()) }
+    }
+    ""
+}
+
+fn suggest_replacement(cause: str, v: Verdict, e: ToolEvent) -> str {
+    match cause {
+        "secret_fence" => "Use a public example file, a managed secret reference, or bedit MCP for test fixtures.",
+        "destructive_git" => "bgit status && git pull --rebase && git push",
+        "destructive_fs" => "Use a scoped reversible command or bgit status to inspect targets first.",
+        "credential_access" => "Ask the account owner to complete credential operations directly.",
+        "protected_branch" => "gh pr merge <PR> --squash",
+        "shell_syntax" => "Use native Write/Edit or bedit MCP, or fix shell quoting and retry.",
+        "policy_error" => "Run bguard policy lint on the configured policy files to fix policy errors.",
+        "invalid_event" => "Submit one valid JSON event matching the selected provider schema.",
+        "invalid_usage" => "Run bguard --help or bguard <command> --help for valid flags.",
+        "audit_error" => "Point --audit at a writable regular .jsonl file in a non-sensitive directory.",
+        "unsafe_cwd" => "Run from a resolved, non-sensitive working directory.",
+        "escalation_required" => "Use bguard dispatch with --escalate-cmd to forward escalated events.",
+        _ => {
+            let prog = blocked_program(v, e)
+            match prog {
+                "grep" | "egrep" | "fgrep" | "rg" => "bcode search <pattern> --repo .",
+                "find" => "bcode glob --repo .",
+                "sed" => "bedit replace <file> --old <old> --new <new>",
+                "cat" | "tee" => if cause == "redirect_write" { "bedit create <file> or bedit replace <file> --old <old> --new <new>" } else { "bcode read <file>" },
+                "head" | "tail" => "bcode read <file>",
+                "jq" => "bjq '<filter>' <file>",
+                "git" => "bgit status",
+                "pytest" => "btest pytest tests/ --jobs auto --compact",
+                "btest" => "btest run --jobs auto --compact",
+                "python" | "python3" => "bedit replace <file> --old <old> --new <new> (or bpython -c '...')",
+                _ => if cause == "protected_path" { "Review policy rules or request approval before modifying protected paths." }
+                    else if cause == "flag_limit" { "btest run --jobs auto --compact" }
+                    else if cause == "redirect_write" { "bedit create <file> or bedit replace <file> --old <old> --new <new>" }
+                    else { "Inspect the blocking rule with bguard explain." },
+            }
+        },
+    }
+}
+
+fn safe_inline_arg(s: str) -> bool {
+    if s == "" || s.len() > 120 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b >= 127 || b == 39 { return false }
+    }
+    for token in [".env", ".ssh", ".aws", ".netrc", ".npmrc", ".pypirc", ".pfx", ".p12", ".pem", ".key", "credentials", "secret", "token"] {
+        if lower_ascii(s).contains(token) { return false }
+    }
+    true
+}
+
+fn policy_flag_fragment(o: Options, include_paths: bool) -> str {
+    let out = ""
+    if !include_paths { return out }
+    if o.policy != "" && safe_inline_arg(o.policy) { out.push(" --policy '${o.policy}'") }
+    for d in o.always_policy_dirs {
+        if safe_inline_arg(d) { out.push(" --always-policy-dir '$d'") }
+    }
+    for d in o.policy_dirs {
+        if safe_inline_arg(d) { out.push(" --policy-dir '$d'") }
+    }
+    if o.state != "" && safe_inline_arg(o.state) { out.push(" --repo-state-dir '${o.state}'") }
+    if o.off_when_unregistered { out.push(" --off-when-unregistered") }
+    out
+}
+
+fn build_explain_cmd(o: Options, v: Verdict, e: ToolEvent, redact_payload: bool) -> str {
+    let redact = redact_payload || one(v.deny_code, ["secret", "policy", "event", "usage", "audit", "cwd", "escalate"])
+    let flags = policy_flag_fragment(o, !one(v.deny_code, ["policy", "usage"]))
+    if e.command != "" {
+        let payload = if !redact && safe_inline_arg(e.command) { e.command.clone() } else { "<command>" }
+        return "bguard explain$flags --cmd '$payload'"
+    }
+    if e.file_path != "" {
+        let tool = if e.tool_name != "" && safe_inline_arg(e.tool_name) { " --tool ${e.tool_name}" } else { "" }
+        let payload = if !redact && safe_inline_arg(e.file_path) { e.file_path.clone() } else { "<path>" }
+        return "bguard explain$flags$tool --file '$payload'"
+    }
+    "bguard explain$flags --cmd '<command>'"
+}
+
+fn enrich_verdict(mut v: Verdict, o: Options, e: ToolEvent) {
+    if v.action == "allow" { return }
+    if v.rule_id == "" { v.rule_id = v.rule.clone() }
+    if v.rule_scope == "" { v.rule_scope = "hard_denylist" }
+    if v.cause == "" { v.cause = classify_builtin_cause(if v.deny_code != "" { v.deny_code.clone() } else { v.rule.clone() }) }
+    if v.replacement == "" { v.replacement = suggest_replacement(v.cause, v, e) }
+    if v.explain_cmd == "" { v.explain_cmd = build_explain_cmd(o, v, e, false) }
+}
+
+fn policy_location(v: Verdict) -> str {
+    if v.policy_file == "" { return "" }
+    if v.policy_line > 0 { "${v.policy_file}:${v.policy_line}" } else { v.policy_file.clone() }
+}
+
+fn format_hook_reason(v: Verdict) -> str {
+    let label = if v.deny_code == "" { v.rule.clone() } else { v.deny_code.clone() }
+    let base = "$label - ${v.reason}"
+    if v.action == "allow" { return base }
+    let rule = if v.rule_id != "" { v.rule_id.clone() } else { v.rule.clone() }
+    let scope = if v.rule_scope != "" { v.rule_scope.clone() } else { "hard_denylist" }
+    let cause = if v.cause != "" { v.cause.clone() } else { classify_builtin_cause(label) }
+    let loc = policy_location(v)
+    let where_part = if loc != "" { " source=$loc" } else { "" }
+    let repl_part = if v.replacement != "" { " replacement=${v.replacement}" } else { "" }
+    let exp_part = if v.explain_cmd != "" { " explain=${v.explain_cmd}" } else { "" }
+    "$base [rule_id=$rule$where_part scope=$scope cause=$cause$repl_part$exp_part]"
+}
+
+fn format_stderr_denial(v: Verdict) -> str {
+    let rule = if v.rule_id != "" { v.rule_id.clone() } else { v.rule.clone() }
+    let scope = if v.rule_scope != "" { v.rule_scope.clone() } else { "hard_denylist" }
+    let cause = if v.cause != "" { v.cause.clone() } else { classify_builtin_cause(v.deny_code) }
+    let loc = policy_location(v)
+    let where_part = if loc != "" { " source=$loc" } else { "" }
+    let out = "bguard blocked operation ($rule): ${v.reason}\n  rule_id=$rule$where_part scope=$scope cause=$cause"
+    if v.replacement != "" { out.push("\n  replacement: ${v.replacement}") }
+    if v.explain_cmd != "" { out.push("\n  explain: ${v.explain_cmd}") }
+    out
+}
+
+fn format_explain_json(v: Verdict, p: Policy) -> str {
+    let encoded = std.json.encode(v)
+    let layers = std.json.encode(p.layers)
+    "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},\"scope\":\"${p.scope}\",${encoded[1..encoded.len() - 1]},\"always_policy_loaded\":${p.always_loaded},\"policy_layers\":$layers}"
+}
+
+fn format_explain_text(v: Verdict, p: Policy) -> str {
+    let builtins_only = v.action == "allow" && !p.loaded && !p.off
+    let note = if builtins_only { " (built-in firewall only, no policy loaded)" } else { "" }
+    let policy_info = if p.off && p.loaded { "always-on only (${p.rules.len()} rules, ${p.escalations.len()} escalations; scoped policy skipped)" }
+        else if p.off { "skipped (built-in blocks only)" }
+        else if p.loaded { "loaded (${p.rules.len()} rules, ${p.escalations.len()} escalations)" }
+        else if builtins_only { "none (pass --policy FILE or --policy-dir DIR)" }
+        else { "none (built-in defaults only, pass --policy-dir DIR)" }
+    let code = if v.deny_code != "" && v.deny_code != v.rule { " code=${v.deny_code}" } else { "" }
+    let commands = [std.json.encode(c.argv) for c in v.commands]
+    let out = "${v.action} [${v.rule}]$code ${v.reason}$note\nscope: ${p.scope}\npolicy: $policy_info"
+    if !p.layers.is_empty() {
+        let items = ["${l.scope}:${l.source}=${l.status}(rules=${l.rules})" for l in p.layers]
+        out.push("\nlayers: ${std.text.join(items, ", ")}")
+    }
+    if v.action != "allow" {
+        let rule = if v.rule_id != "" { v.rule_id.clone() } else { v.rule.clone() }
+        let loc = policy_location(v)
+        let loc_part = if loc != "" { " source=$loc" } else { "" }
+        out.push("\ndiagnostic: rule_id=$rule$loc_part scope=${v.rule_scope} cause=${v.cause}")
+        if v.replacement != "" { out.push("\nreplacement: ${v.replacement}") }
+        if v.explain_cmd != "" { out.push("\nexplain: ${v.explain_cmd}") }
+    }
+    out.push("\nescalate=${v.escalate} escalate_rule=${v.escalate_rule}\ncommands ${std.text.join(commands," ")}")
+    out
+}
+
+fn usage_for(mode: str, sub: str) -> str {
+    if mode == "policy" || (mode == "policy-lint") {
+        return r#"bguard policy lint — statically check policy files for shadowing, untested rules, cross-flag leaks and wildcard traps (bguard 3.4.0).
+
+Usage:
+  bguard policy lint [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--json]
+
+Checks:
+  rule_shadowed      Earlier allow/deny/defer rule completely shadows a later rule
+  untested_rule      Rule has zero [[tests]] cases covering it
+  cross_flag_leak    unless_args_any or broad interior-wildcard globs spanning unrelated flags
+  wildcard_boundary  match_write_targets / match_path_globs using "**" without "/**"
+
+Exit 0 clean, 1 lint findings reported, 2 invalid arguments or unreadable policy.
+
+Examples:
+  bguard policy lint example.toml
+  bguard policy lint --policy-dir rules.d --always-policy-dir always.d --json
+"#
+    }
+    match mode {
+        "hook" => r#"bguard hook — run PreToolUse firewall directly for a host provider (bguard 3.4.0).
+
+Usage:
+  bguard hook --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR]
+              [--repo-state-dir DIR] [--project-env NAME] [--ignore-off-if-env NAME=VALUE]
+              [--audit LOG.jsonl] [--audit-log PATH] [--json]
+
+Providers: claude codex antigravity muse droid opencode generic
+--policy-dir, --always-policy-dir and --ignore-off-if-env are repeatable.
+Returns exit 0 with native wire decision ({} on allow, hookSpecificOutput on Claude/Codex deny).
+
+Examples:
+  printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard hook --provider claude --policy example.toml
+  printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard hook --provider codex --always-policy-dir always.d
+"#,
+        "dispatch" => r#"bguard dispatch — run PreToolUse firewall and forward matched [[escalate]] events to a child hook (bguard 3.4.0).
+
+Usage:
+  bguard dispatch --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR]
+                  [--repo-state-dir DIR] [--off-when-unregistered] [--project-env NAME]
+                  [--ignore-off-if-env NAME=VALUE] [--escalate-cmd PATH] [--escalate-arg ARG ...]
+                  [--audit LOG.jsonl] [--audit-log PATH]
+
+Providers: claude codex antigravity muse droid opencode generic
+--policy-dir, --always-policy-dir, --ignore-off-if-env and --escalate-arg are repeatable.
+--always-policy-dir stays enforced even when --off-when-unregistered or status: off skips --policy-dir.
+
+Examples:
+  bguard dispatch --provider claude --repo-state-dir /etc/bguard/repos --always-policy-dir /etc/bguard/always.d
+  bguard dispatch --provider codex --policy example.toml --escalate-cmd /usr/local/bin/review-hook
+"#,
+        "explain" => r#"bguard explain — inspect how firewall and policy judge a command or file without executing it (bguard 3.4.0).
+
+Usage:
+  bguard explain [--cwd DIR] [--tool NAME] [--cmd CMD | --cmd=CMD] [--file PATH | --file=PATH]
+                 [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR]
+                 [--repo-state-dir DIR] [--off-when-unregistered] [--project-env NAME]
+                 [--ignore-off-if-env NAME=VALUE] [--exit-code] [--json]
+
+Exit 0 on allow, 2 on deny/defer or invalid arguments/policy.
+--exit-code explicitly confirms preflight exit-code mode (0 allow, 2 blocked) without execution.
+Reports scope (scope_on, scope_off, scope_unregistered, scope_unresolved), policy layers,
+rule_id, policy_file, policy_line, cause, replacement and explain_cmd.
+
+Examples:
+  bguard explain --cmd 'git status' --json
+  bguard explain --exit-code --policy example.toml --cmd 'btest run --engine auto --jobs 7' --json
+"#,
+        "test-policy" | "test" => r#"bguard test-policy — run inline [[tests]] fixtures against loaded policies (bguard 3.4.0).
+
+Usage:
+  bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR]
+                     [--repo-state-dir DIR] [--project-env NAME] [--ignore-off-if-env NAME=VALUE]
+                     [--filter PATTERN] [--rule ID] [--only-failures] [--flag-order] [--json]
+  bguard test FILE [FLAGS...]   (alias for test-policy)
+
+Flags:
+  --filter PATTERN   Run only cases matching PATTERN (substring or *? glob)
+  --rule ID          Run only cases targeting rule ID
+  --only-failures    Show only failed cases in output
+  --flag-order       Auto-generate argument-order permutations for multi-flag commands
+
+Exit 0 all pass, 1 mismatches, 2 invalid arguments, unreadable policy or zero cases matched.
+
+Examples:
+  bguard test-policy example.toml --json
+  bguard test-policy example.toml --rule btest-jobs-cap --flag-order --only-failures
+"#,
+        "check" => r#"bguard check — evaluate one JSON event (or JSONL stream) from stdin with diagnostic JSON (bguard 3.4.0).
+
+Usage:
+  bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]
+
+Providers: auto claude codex antigravity muse droid opencode generic cursor mcp
+Check reads stdin only. Exit 0 on allow, 2 on block or invalid input/usage.
+
+Examples:
+  printf '%s\n' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | bguard check --provider claude --json
+  bguard check --stream --policy example.toml < events.jsonl
+"#,
+        "replay" => r#"bguard replay — evaluate a JSONL event log against policy (bguard 3.4.0).
+
+Usage:
+  bguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]
+
+Exit 0 on zero regressions, 1 on regressions, 2 on invalid input or missing policy/log.
+
+Examples:
+  bguard replay --policy example.toml --log events.jsonl --json
+"#,
+        "diff-policy" => r#"bguard diff-policy — compare routed decisions between OLD and NEW policies on an event log (bguard 3.4.0).
+
+Usage:
+  bguard diff-policy OLD NEW --log EVENTS.jsonl [--json]
+
+Exit 0 on clean comparison, 2 on invalid or empty input.
+
+Examples:
+  bguard diff-policy old.toml new.toml --log events.jsonl --json
+"#,
+        "torture-check" => r#"bguard torture-check — run the built-in adversarial regression and security suite (bguard 3.4.0).
+
+Usage:
+  bguard torture-check --all
+
+Exit 0 when every check passes, 1 on failure.
+
+Examples:
+  bguard torture-check --all
+"#,
+        _ => r#"Use this instead of running a command to test whether policy allows it (bguard 3.4.0).
+  bguard explain --cmd 'git status' --json
+  bguard policy lint example.toml
+  bguard test-policy example.toml --json
+
+Subcommands (run `bguard <command> --help` for full flags and examples):
+  bguard hook --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--repo-state-dir DIR] [--audit-log PATH]
+  bguard dispatch --provider NAME [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--repo-state-dir DIR] [--off-when-unregistered] [--escalate-cmd PATH]
+  bguard explain [--cwd DIR] [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--exit-code] [--json]
+  bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]
+  bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--filter PAT] [--rule ID] [--only-failures] [--flag-order] [--json]
+  bguard test FILE [--json]  (alias for test-policy)
+  bguard policy lint [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--json]
+  bguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]
+  bguard diff-policy OLD NEW --log EVENTS.jsonl [--json]
+  bguard torture-check --all
+  bguard --version
+
+Group A blocks secret access, forced/deleting pushes, gh credential operations, admin merges and catastrophic filesystem commands.
+Exit 0 allow/pass, 1 mismatches/lint findings/failed torture check, 2 blocked check/explain, invalid input or usage.
+Hook and dispatch return 0 for a delivered decision, including denial.
+"#,
+    }
+}

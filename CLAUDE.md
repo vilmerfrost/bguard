@@ -1,4 +1,4 @@
-# bguard maintenance v3.3.0
+# bguard maintenance v3.4.0
 
 For `explain` text, label the first line of an allow with `no policy loaded` only when `policy_loaded` and `scope_off` are both false. Show both policy flags in JSON. Keep text traces compact and show a distinct denial code. Use `explain --cwd DIR` for scope and event paths. Keep `--cwd` fenced. Only streams and batches pin the image at startup. Single events check identity for candidate inspection commands.
 
@@ -24,7 +24,11 @@ Rule #1 is to run `blood guide` before editing Blood code. Read `blood guide std
 
 Use Blood 0.0.28. Keep the implementation and tests 0% Python. Never execute event text. Keep functions at 450 lines or less. Use `provide { std.sys.Host }` only in main.blood or test blocks. Only use hang watchdogs of at least 5000 ms. Measure speed separately from pass criteria.
 
-Keep the bsafe and btelemetry 0.2.0 pins in sync with README.md and package.lock. Do not edit the dependency checkout. Do not put personal paths or private names in source, docs or fixtures. Keep this repository local. Update the relevant documentation with each change.
+Keep the bsafe and btelemetry 0.3.0 pins in sync with README.md and package.lock. Emit `btelemetry.Outcome.Refused` on policy and firewall denials. Do not edit the dependency checkout. Do not put personal paths or private names in source, docs or fixtures. Keep this repository local. Update the relevant documentation with each change.
+
+Mode-specific `--help` is required on every subcommand (`hook`, `dispatch`, `explain`, `check`, `test-policy`, `policy lint`, `replay`, `diff-policy`, `torture-check`). Keep `usage_reason()` aligned with `options()` and `known_flags()` — including `policy lint` (`missing policy subcommand`, `missing flag --policy, --policy-dir, or --always-policy-dir`), `explain --exit-code`, `test-policy --filter`/`--rule`/`--only-failures`/`--flag-order`, and `--always-policy-dir` — while never echoing flag values.
+
+Every denial across human stderr (`check`), JSON (`explain --json`, `check --json`), hook output (`permissionDecisionReason` inside `hookSpecificOutput` on Claude/Codex, top-level JSON fields on diagnostic providers), and audit logs (`--audit`, `--audit-log`) carries `rule_id`, `policy_file`, `policy_line`, `scope`/`rule_scope` (`always`, `global`, `project`, `hard_denylist`), classified `cause`, contextual `replacement` and matching `explain_cmd` without leaking fenced secret values or raw audit arguments. Keep `--always-policy-dir` enforced independently of scoped `--policy-dir` and report `always_policy_loaded` and `policy_layers` (including `empty` and `skipped` layers) in `explain --json`. Disclose missing policy files/directories explicitly.
 
 Keep the CLI exit contracts separate. `check` exits 2 on a block. `hook --provider claude` exits 0 after writing a native deny decision. Claude, Codex and Cursor allows must remain `{}`. Load the explicit policy file first. Append each repeatable `--policy-dir` in CLI order and sort fragments within it. Share ID checks and limits across all files. Reject malformed files, duplicate IDs and links. Keep marker and environment predicates free of subprocesses. Preserve the bsafe fence and hard command blocks before policy allows. Keep denial codes in diagnostic and audit JSON.
 
@@ -53,13 +57,15 @@ Run the following commands directly from this checkout.
 ```sh
 blood check
 blood lint
-blood test
+BLOOD_NO_VERDICT_CACHE=1 blood test
 blood build --release -o ./bguard
 ./bguard --version
 ./bguard torture-check --all
 ./bguard test example.toml
-./bguard test-policy --policy example.toml --json
+./bguard test-policy --policy example.toml --flag-order --json
+./bguard policy lint example.toml --json
+blint check --repo . --pack blood
 bsynth scan --repo . --json
 ```
 
-Require zero lint findings, 113/113 unit tests, 82/82 torture checks, 32/32 example policy cases and zero scan hazards. Preserve all 188 hostile vectors, 3,163 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Check 45 verifies physical repo scope. Checks 46–52 run one release-binary dispatch matrix per provider, including exact wire output, routing and bypass. Checks 53–55 cover launcher options, write destinations and unproven repo scope. Checks 56–63 cover the profile, launcher and Git options, aliases, child environment, executable checks, write routing and audit log. Checks 64–66 verify Group A in unregistered directories, project and override precedence, and scope diagnostics. Checks 67–68 cover 48 hostile explain calls, identity, live CLI decisions and trace redaction. Checks 69–79 cover parameter operands, compound endings, canonical system directories, JSON spans, glob parity, recursive writes, physical escalation paths and CLI diagnostics. Check 53 includes mixed-case launchers, `eval --`, `env -S` options and `git --attr-source`. Repeat the gates and README's 50-run cold dispatch benchmark on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.
+Require zero lint findings, 0 failed unit tests (auto-counted), 0 failed torture checks (all checks passing), 0 failed `example.toml` policy cases (auto-counted) and zero scan hazards. Preserve all 188 hostile vectors, 3,163 mutations and the original 60 everyday commands. Checks 37–42 cover key isolation and policy layering. Checks 43–44 cover everyday shell use and Group A denial codes. Check 45 verifies physical repo scope. Checks 46–52 run one release-binary dispatch matrix per provider, including wire output, routing and bypass. Checks 53–55 cover launcher options, write destinations and unproven repo scope. Checks 56–63 cover the profile, launcher and Git options, aliases, child environment, executable checks, write routing and audit log. Checks 64–66 verify Group A in unregistered directories, project and override precedence, and scope diagnostics. Checks 67–68 cover 48 hostile explain calls, identity, live CLI decisions and trace redaction. Checks 69–79 cover parameter operands, compound endings, canonical system directories, JSON spans, glob parity, recursive writes, physical escalation paths and CLI diagnostics. Checks 80–82 cover the compiled fence, `diff-policy`, and Codex hooks. Checks 83–89 cover typed flag/stream/operand matchers (`flag_names`, `flag_allowed_values`, `flag_forms`, `max_flag_occurrences`, `has_file_operands`, `stdin_from_pipe`, `stdout_to_pipe`, `stdout_redirected_to_file`, `stderr_redirected_to_file`, `ignore_dev_null`), `--always-policy-dir`, actionable denial diagnostics, `explain --exit-code` preflight, `btelemetry.Outcome.Refused`, `policy lint`, filtered `test-policy` with `--flag-order`, mode-specific `--help`, and the Gauntlet replay regression pack. Check 53 includes mixed-case launchers, `eval --`, `env -S` options and `git --attr-source`. Repeat the gates on macOS arm64 and Linux x86_64. Use synthetic data. Report fixture coverage separately from live provider integration.

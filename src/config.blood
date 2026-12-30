@@ -112,12 +112,36 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             }
         } else if k == "flag_allowed_values" {
             r.flag_allowed_values = strings(entry.value)?
+        } else if k == "flag_forms" {
+            r.flag_forms = strings(entry.value)?
+            let seen_forms = Set.new<str>()
+            for form in r.flag_forms {
+                if !one(form, ["separate", "equals", "attached"]) || !seen_forms.insert(form.clone()) {
+                    fail Invalid { reason: "flag_forms must contain unique values from separate, equals, attached" }
+                }
+            }
+        } else if k == "max_flag_occurrences" {
+            let .Int { v } = entry.value else { fail Invalid { reason: "max_flag_occurrences must be a non-negative integer" } }
+            if v < 0 || v > 10000 { fail Invalid { reason: "max_flag_occurrences must be between 0 and 10000" } }
+            r.max_flag_occurrences = .Some(v.to_u64())
+        } else if k == "has_file_operands" {
+            let .Bool { v } = entry.value else { fail Invalid {} }
+            r.has_file_operands = .Some(v)
         } else if k == "stdin_from_pipe" {
             let .Bool { v } = entry.value else { fail Invalid {} }
             r.stdin_from_pipe = .Some(v)
+        } else if k == "stdout_to_pipe" {
+            let .Bool { v } = entry.value else { fail Invalid {} }
+            r.stdout_to_pipe = .Some(v)
         } else if k == "stdout_redirected_to_file" {
             let .Bool { v } = entry.value else { fail Invalid {} }
             r.stdout_redirected_to_file = .Some(v)
+        } else if k == "stderr_redirected_to_file" {
+            let .Bool { v } = entry.value else { fail Invalid {} }
+            r.stderr_redirected_to_file = .Some(v)
+        } else if k == "ignore_dev_null" {
+            let .Bool { v } = entry.value else { fail Invalid {} }
+            r.ignore_dev_null = v
         } else if k == "require_exec_outside_cwd" {
             let .Bool { v } = entry.value else { fail Invalid {} }
             r.require_exec_outside_cwd = v
@@ -129,6 +153,8 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             else if k == "action" { r.action = move v }
             else if k == "reason" { r.reason = move v }
             else if k == "deny_code" { r.deny_code = move v }
+            else if k == "cause" { r.cause = move v }
+            else if k == "replacement" { r.replacement = move v }
             else if k == "match_cmd" { r.cmd = move v }
             else if k == "match_exec" {
                 if v.contains("\\") || v.split("/").contains("..") || v.ends_with("/") || v == "." || v.ends_with("/.") ||
@@ -149,8 +175,11 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
         }
     }
     if r.id == "" || !one(r.action, ["allow","deny","defer"]) { fail Invalid { reason: "rule needs an id and a valid action" } }
-    if r.flag_names.is_empty() != r.flag_allowed_values.is_empty() {
-        fail Invalid { reason: "flag_names and flag_allowed_values must be used together" }
+    if (!r.flag_allowed_values.is_empty() || !r.flag_forms.is_empty() || r.max_flag_occurrences.is_some()) && r.flag_names.is_empty() {
+        fail Invalid { reason: "flag_names is required with flag_allowed_values, flag_forms, or max_flag_occurrences" }
+    }
+    if !r.flag_names.is_empty() && r.flag_allowed_values.is_empty() && !r.max_flag_occurrences.is_some() {
+        fail Invalid { reason: "flag_names requires flag_allowed_values or max_flag_occurrences" }
     }
     validate_exemption(r)?
     if r.action != "allow" && r.deny_code == "" { r.deny_code = r.id.clone() }
@@ -219,18 +248,66 @@ fn policy_case(item: toml.Value) -> ToolEvent fails { Invalid } {
     e
 }
 
+// Scan 1-based line numbers of [[rules]] and [[rule]] table-array headers.
+fn header_lines(s: str, target: str) -> Vec<u64> {
+    let lines = Vec.new<u64>()
+    let num: u64 = 0
+    let in_triple: u8 = 0
+    for raw in s.lines() {
+        num += 1
+        let line = raw.trim()
+        if in_triple == 0 {
+            if line.starts_with(target) {
+                let rest = line[target.len()..]
+                if rest == "" || rest.starts_with(" ") || rest.starts_with("\t") || rest.starts_with("#") {
+                    lines.push(num)
+                }
+            }
+        }
+        // Track multiline triple-quoted TOML strings across lines.
+        let i: u64 = 0
+        while i < raw.len() {
+            let b = raw.byte(i)
+            if in_triple == 0 {
+                if b == '#' { break }
+                if (b == '"' || b == 39) && i + 2 < raw.len() && raw.byte(i + 1) == b && raw.byte(i + 2) == b {
+                    in_triple = b
+                    i += 3
+                    continue
+                }
+            } else if b == in_triple && i + 2 < raw.len() && raw.byte(i + 1) == b && raw.byte(i + 2) == b {
+                in_triple = 0
+                i += 3
+                continue
+            } else if in_triple == '"' && b == '\\' {
+                i += 2
+                continue
+            }
+            i += 1
+        }
+    }
+    lines
+}
+
 // Parse each document separately. A broken fragment cannot borrow a header or
 // keys from its neighbour. IDs and limits apply to the combined policy.
 fn append_policy(mut p: Policy, mut ids: Set<str>, s: str) fails { Invalid } {
+    append_policy_scoped(mut p, mut ids, s, "", "global")?
+}
+
+fn append_policy_scoped(mut p: Policy, mut ids: Set<str>, s: str, source_file: str, scope_label: str) fails { Invalid } {
     p.loaded = true
     if s.len() > 1048576 { fail Invalid {} }
     let doc = try { toml.parse(s)? } catch {
         toml.Error { line, col, .. } => fail Invalid { reason: "invalid TOML at line $line, column $col" }
     }
+    let rules_lines = header_lines(s, "[[rules]]")
+    let rule_lines = header_lines(s, "[[rule]]")
     let .Table { entries } = doc else { fail Invalid {} }
     for entry in entries {
         let .Array { items } = entry.value else { fail bad_key(entry.key) }
         if items.len() > 1024 || !one(entry.key, ["rules","rule","tests","test","escalate"]) { fail bad_key(entry.key) }
+        let idx: u64 = 0
         for item in items {
             if entry.key == "escalate" {
                 let r = escalation(item)?
@@ -241,11 +318,16 @@ fn append_policy(mut p: Policy, mut ids: Set<str>, s: str) fails { Invalid } {
                 let r = rule(item)?
                 if p.rules.len() >= 1024 { fail Invalid { reason: "policy limit exceeded" } }
                 if !ids.insert(r.id.clone()) { fail Invalid { reason: "duplicate rule ID or escalation name" } }
+                r.source_file = source_file.clone()
+                r.rule_scope = scope_label.clone()
+                let src_lines = if entry.key == "rules" { rules_lines } else { rule_lines }
+                if idx < src_lines.len() { r.source_line = src_lines[idx] }
                 p.rules.push(move r)
             } else {
                 if p.cases.len() >= 1024 { fail Invalid {} }
                 p.cases.push(policy_case(item)?)
             }
+            idx += 1
         }
     }
 }
@@ -258,15 +340,36 @@ fn policy_text(s: str) -> Policy fails { Invalid } {
 }
 
 fn load_policy(path: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
+    load_policy_scoped(path, "global")?
+}
+
+fn load_policy_scoped(path: str, scope_label: str) -> Policy needs { std.sys.Fs } fails { Invalid } {
     let file = if path != "" { path.clone() } else { "bguard.toml" }
     if path == "" {
         let exists = try { std.sys.Fs.exists(file)? } catch { _ => fail Invalid {} }
         if !exists { return Policy {} }
     }
-    let st = std.sys.Fs.stat(file) ?? { fail file_error(file,"cannot read policy file") }
+    let st = try { std.sys.Fs.stat(file)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail file_error(file,"missing policy file") }
+            fail file_error(file,"cannot read policy file")
+        }
+    }
     if !(st.kind is .File) || st.len > 1048576 { fail file_error(file,"expected regular file up to 1 MiB") }
     let s = try { std.sys.Fs.read_text(file)? } catch { _ => fail Invalid {} }
-    try { policy_text(s)? } catch { Invalid { reason } => fail file_error(file,reason) }
+    let p = Policy {}
+    let ids = Set.new<str>()
+    let source = base_name(file)
+    try { append_policy_scoped(mut p, mut ids, s, source, scope_label)? } catch { Invalid { reason } => fail file_error(file,reason) }
+    p.layers.push(PolicyLayer {
+        scope: scope_label.clone(),
+        source,
+        status: "loaded",
+        rules: p.rules.len(),
+        escalations: p.escalations.len(),
+    })
+    if scope_label == "always" { p.always_loaded = true }
+    p
 }
 
 fn load_policies(path: str, dirs: Vec<str>) -> Policy needs { std.sys.Fs } fails { Invalid } {
@@ -275,12 +378,21 @@ fn load_policies(path: str, dirs: Vec<str>) -> Policy needs { std.sys.Fs } fails
     let ids = Set.new<str>()
     for r in p.rules { ids.insert(r.id.clone()) }
     for r in p.escalations { ids.insert(r.name.clone()) }
-    for dir in dirs { append_directory(mut p,mut ids,dir)? }
+    for dir in dirs { append_directory_scoped(mut p,mut ids,dir,"global")? }
     p
 }
 
 fn append_directory(mut p: Policy, mut ids: Set<str>, dir: str) needs { std.sys.Fs } fails { Invalid } {
-    let st = std.sys.Fs.stat(dir) ?? { fail file_error(dir,"cannot read policy directory") }
+    append_directory_scoped(mut p, mut ids, dir, "global")?
+}
+
+fn append_directory_scoped(mut p: Policy, mut ids: Set<str>, dir: str, scope_label: str) needs { std.sys.Fs } fails { Invalid } {
+    let st = try { std.sys.Fs.stat(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail file_error(dir,"missing policy directory") }
+            fail file_error(dir,"cannot read policy directory")
+        }
+    }
     if !(st.kind is .Dir) { fail file_error(dir,"expected a policy directory") }
     let listing = std.sys.Fs.list_lossless(dir) ?? { fail Invalid {} }
     if !listing.invalid.is_empty() { fail Invalid {} }
@@ -293,12 +405,31 @@ fn append_directory(mut p: Policy, mut ids: Set<str>, dir: str) needs { std.sys.
         }
     }
     // An empty directory needs no physical path for the pinned reader.
-    if files.is_empty() { return }
+    if files.is_empty() {
+        p.layers.push(PolicyLayer {
+            scope: scope_label.clone(),
+            source: base_name(dir),
+            status: "empty",
+            rules: 0,
+            escalations: 0,
+        })
+        return
+    }
     files.sort()
     let root = std.sys.Fs.resolve(dir) ?? { fail Invalid {} }
     for name in files {
+        let before_rules = p.rules.len()
+        let before_esc = p.escalations.len()
         let file = bsafe.pinned.read_file_safe(fence(),root,name,1048576) ?? { fail Invalid {} }
         let s = std.text.from_utf8(file.bytes) ?? { fail Invalid {} }
-        try { append_policy(mut p,mut ids,s)? } catch { Invalid { reason } => fail file_error(name,reason) }
+        try { append_policy_scoped(mut p,mut ids,s,name,scope_label)? } catch { Invalid { reason } => fail file_error(name,reason) }
+        p.layers.push(PolicyLayer {
+            scope: scope_label.clone(),
+            source: name.clone(),
+            status: "loaded",
+            rules: p.rules.len() - before_rules,
+            escalations: p.escalations.len() - before_esc,
+        })
+        if scope_label == "always" { p.always_loaded = true }
     }
 }

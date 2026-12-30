@@ -1,0 +1,549 @@
+namespace bguard
+
+fn v340_typed_matcher_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = policy_text(r#"[[rules]]
+id = "btest-module-cap"
+action = "deny"
+match_cmds = ["btest"]
+flag_names = ["--module", "-m"]
+max_flag_occurrences = 20
+reason = "Cap repeated --module flags at 20 per btest call."
+
+[[rules]]
+id = "equals-only-jobs"
+action = "deny"
+match_cmds = ["runner"]
+flag_names = ["--jobs", "-j"]
+flag_allowed_values = ["1", "2"]
+flag_forms = ["separate", "equals"]
+reason = "Only --jobs/--jobs=/-j/-j= values 1 or 2 are allowed."
+
+[[rules]]
+id = "direct-grep-files"
+action = "deny"
+match_cmds = ["grep", "rg"]
+has_file_operands = true
+reason = "Use bcode search when searching files directly."
+
+[[rules]]
+id = "no-stdout-file"
+action = "deny"
+match_cmds = ["btest"]
+stdout_redirected_to_file = true
+ignore_dev_null = true
+reason = "Do not redirect btest stdout to a file; use --compact."
+
+[[rules]]
+id = "no-stderr-log"
+action = "deny"
+match_cmds = ["noisy"]
+stderr_redirected_to_file = true
+ignore_dev_null = true
+reason = "Do not redirect stderr to a file."
+
+[[rules]]
+id = "piped-cat"
+action = "defer"
+match_cmds = ["cat"]
+stdout_to_pipe = true
+reason = "Check piped cat usage.""#) ?? { return false }
+
+    // 20 mixed --module and --module= flags allowed; 21 denied.
+    let mod20 = "btest run"
+    for i in 0..20 {
+        if i % 2 == 0 { mod20.push(" --module m$i") } else { mod20.push(" --module=m$i") }
+    }
+    let mod21 = "$mod20 --module=m20"
+    let mod21_short = "$mod20 -m m20"
+    let mod_after_dd = "btest run -- --module a --module b --module c --module d --module e --module f --module g --module h --module i --module j --module k --module l --module m --module n --module o --module p --module q --module r --module s --module t --module u"
+    if !picks(p, "default", [mod20, mod_after_dd]) { return false }
+    if !picks(p, "btest-module-cap", [mod21, mod21_short]) { return false }
+
+    // flag_forms = ["separate", "equals"] matches --jobs 7 / --jobs=7 / -j 7 / -j=7, ignores attached -j7.
+    if !picks(p, "equals-only-jobs", ["runner --jobs 7", "runner --jobs=7", "runner -j 7", "runner -j=7"]) { return false }
+    if !picks(p, "default", ["runner --jobs 2", "runner --jobs=1", "runner -j7"]) { return false }
+
+    // has_file_operands distinguishes direct file grep/rg from piped grep/rg.
+    if !picks(p, "direct-grep-files", [
+        "grep foo file.py",
+        "grep -n -C 2 foo file.py",
+        "grep -e foo file.py",
+        "rg foo src/",
+        "rg -n --glob '*.py' foo src/",
+        "git status | grep foo.py extra.py",
+    ]) { return false }
+    if !picks(p, "default", [
+        "git status | grep foo.py",
+        "git status | grep -n -C 2 foo.py",
+        "git status | grep -e foo",
+        "git log | rg foo",
+        "grep foo -",
+        "grep -e foo",
+    ]) { return false }
+
+    // Stream-aware redirection: 2>/dev/null and >/dev/null allowed under ignore_dev_null; real stdout/stderr files blocked.
+    if !picks(p, "no-stdout-file", [
+        "btest run > /tmp/out.txt",
+        "btest run 1> out.log",
+        "btest run > /tmp/out.txt 2>/dev/null",
+        "btest run &> /tmp/both.log",
+    ]) { return false }
+    if !picks(p, "default", [
+        "btest run 2>/dev/null",
+        "btest run >/dev/null",
+        "btest run 2> err.log",
+        "noisy 2>/dev/null",
+    ]) { return false }
+    if !picks(p, "no-stderr-log", ["noisy 2> err.log", "noisy &> err.log"]) { return false }
+    if !picks(p, "piped-cat", ["cat README.md | head"]) { return false }
+    if !picks(p, "default", ["cat README.md"]) { return false }
+
+    // Reject invalid schema combinations.
+    for bad in [
+        "[[rules]]\nid='a'\naction='deny'\nflag_forms=['separate']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['--jobs']\nflag_allowed_values=['1']\nflag_forms=['bogus']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['--jobs']\nflag_allowed_values=['1']\nflag_forms=['equals','equals']",
+        "[[rules]]\nid='a'\naction='deny'\nmax_flag_occurrences=5",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['--m']\nmax_flag_occurrences=-1",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['--m']\nmax_flag_occurrences='5'",
+        "[[rules]]\nid='a'\naction='deny'\nhas_file_operands='true'",
+        "[[rules]]\nid='a'\naction='deny'\nstdout_to_pipe=1",
+        "[[rules]]\nid='a'\naction='deny'\nstderr_redirected_to_file='no'",
+        "[[rules]]\nid='a'\naction='deny'\nignore_dev_null='true'",
+    ] {
+        if (try policy_text(bad)).is_ok() { return false }
+    }
+    true
+}
+
+fn v340_diagnostics_and_preflight_cases(base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Invalid, std.json.Bad } {
+    let dir = "$base/diag"
+    let always_dir = "$dir/always"
+    let empty_dir = "$dir/empty"
+    let state = "$dir/state"
+    let repo_off = scope_fixture(dir, "offproj")?
+    std.sys.Fs.make_dir_all(always_dir)?
+    std.sys.Fs.make_dir_all(empty_dir)?
+    let always_file = "$always_dir/10-jobs.toml"
+    // Line 1: comment, Line 2: [[rules]] -> policy_line must be 2!
+    std.sys.write_text(always_file, "# always-on rule\n[[rules]]\nid = \"jobs-cap\"\naction = \"deny\"\nmatch_cmds = [\"btest\"]\nflag_names = [\"--jobs\", \"-j\"]\nflag_allowed_values = [\"auto\", \"1\", \"2\"]\nreason = \"Use --jobs auto, 1, or 2.\"\n")?
+
+    // 1. explain --json + --exit-code carries rule_id, policy_file, policy_line=2, rule_scope=always, cause=flag_limit, replacement, explain_cmd, policy_layers.
+    let ex_json = cli_fixture([
+        "explain", "--exit-code", "--cwd", repo_off.clone(), "--repo-state-dir", state.clone(),
+        "--always-policy-dir", always_dir.clone(), "--policy-dir", empty_dir.clone(),
+        "--cmd", "btest run --engine auto --jobs 7", "--json",
+    ], "", dir)?
+    if ex_json.status != (std.sys.Exit.Code { code: 2 }) || ex_json.stderr != "" { return false }
+    let m = object_fields(ex_json.stdout)?
+    if field_str(m, "rule_id") != "jobs-cap" || field_str(m, "policy_file") != "10-jobs.toml" ||
+        pick(m, ["policy_line"])? != "2" || field_str(m, "rule_scope") != "always" ||
+        field_str(m, "cause") != "flag_limit" || !field_str(m, "replacement").contains("btest") ||
+        !field_str(m, "explain_cmd").contains("bguard explain") ||
+        !ex_json.stdout.contains("\"always_policy_loaded\":true") ||
+        !ex_json.stdout.contains("\"policy_layers\":[") ||
+        !ex_json.stdout.contains("\"status\":\"skipped\"") { return false }
+
+    // 2. explain --exit-code returns 0 on allow without executing commands.
+    let ex_allow = cli_fixture(["explain", "--exit-code", "--always-policy-dir", always_dir.clone(), "--cmd", "btest run --engine auto --jobs 2"], "", dir)?
+    if !successful(ex_allow) || !ex_allow.stdout.starts_with("allow ") { return false }
+
+    // 3. check stderr + diagnostic JSON carry all required denial fields.
+    let chk = cli_fixture(["check", "--provider", "claude", "--policy", always_file.clone(), "--json"],
+        r#"{"tool_name":"Bash","tool_input":{"command":"btest run --engine auto --jobs 7"}}"#, dir)?
+    if chk.status != (std.sys.Exit.Code { code: 2 }) { return false }
+    if !chk.stderr.contains("rule_id=jobs-cap") || !chk.stderr.contains("source=10-jobs.toml:2") ||
+        !chk.stderr.contains("scope=global") || !chk.stderr.contains("cause=flag_limit") ||
+        !chk.stderr.contains("replacement:") || !chk.stderr.contains("explain:") { return false }
+    let cm = object_fields(chk.stdout)?
+    if field_str(cm, "rule_id") != "jobs-cap" || field_str(cm, "policy_file") != "10-jobs.toml" ||
+        pick(cm, ["policy_line"])? != "2" || field_str(cm, "cause") != "flag_limit" ||
+        !field_str(cm, "replacement").contains("btest") || !field_str(cm, "explain_cmd").contains("bguard explain") { return false }
+
+    // 4. hook output + audit-log carry all required denial fields while keeping Claude top-level hookSpecificOutput only and redacting secrets!
+    let log = "$dir/audit.jsonl"
+    let hk = cli_fixture(["hook", "--provider", "claude", "--always-policy-dir", always_dir.clone(), "--audit-log", log.clone()],
+        r#"{"tool_name":"Bash","tool_input":{"command":"btest run --engine auto --jobs 7"}}"#, dir)?
+    if !successful(hk) { return false }
+    let hf = object_fields(hk.stdout)?
+    if hf.spans.len() != 1 || !hf.spans.contains("hookSpecificOutput") { return false }
+    if !hk.stdout.contains("rule_id=jobs-cap") || !hk.stdout.contains("source=10-jobs.toml:2") ||
+        !hk.stdout.contains("scope=always") || !hk.stdout.contains("cause=flag_limit") ||
+        !hk.stdout.contains("replacement=") || !hk.stdout.contains("explain=") { return false }
+    let audit_text = std.sys.Fs.read_text(log)?
+    let audit_line = std.json.decode<AuditLine>(audit_text.trim())?
+    if audit_line.rule_id != "jobs-cap" || audit_line.policy_file != "10-jobs.toml" ||
+        audit_line.policy_line != 2 || audit_line.scope != "always" ||
+        audit_line.cause != "flag_limit" || !audit_line.replacement.contains("btest") ||
+        !audit_line.explain_cmd.contains("bguard explain") || audit_line.explain_cmd.contains("--jobs 7") { return false }
+
+    // 5. Missing policy dir/file is explicitly disclosed; empty dir disclosed as empty in layers.
+    let miss_file = cli_fixture(["explain", "--policy", "$dir/nope.toml", "--cmd", "git status", "--json"], "", dir)?
+    if miss_file.status != (std.sys.Exit.Code { code: 2 }) || !miss_file.stdout.contains("missing policy file") { return false }
+    let miss_dir = cli_fixture(["explain", "--policy-dir", "$dir/nope-dir", "--cmd", "git status", "--json"], "", dir)?
+    if miss_dir.status != (std.sys.Exit.Code { code: 2 }) || !miss_dir.stdout.contains("missing policy directory") { return false }
+    let empty_ex = cli_fixture(["explain", "--policy-dir", empty_dir.clone(), "--cmd", "git status", "--json"], "", dir)?
+    if !successful(empty_ex) || !empty_ex.stdout.contains("\"status\":\"empty\"") { return false }
+
+    // 6. Telemetry records Outcome.Refused on policy denial.
+    let tel_file = "$dir/telemetry.jsonl"
+    let tel_cmd = std.sys.command(std.sys.Process.self_path()?)
+    tel_cmd.args = ["explain", "--always-policy-dir", always_dir.clone(), "--cmd", "btest run --jobs 7"]
+    tel_cmd.env = .Some(["HOME=$dir", "BLOODTOOLS_TELEMETRY_FILE=$tel_file"])
+    tel_cmd.timeout_ns = 10000000000
+    let tel_out = std.sys.Process.run_status(tel_cmd)?
+    if tel_out.status != (std.sys.Exit.Code { code: 2 }) { return false }
+    let tel_text = std.sys.Fs.read_text(tel_file)?
+    tel_text.contains("\"outcome\":\"refused\"")
+}
+
+fn v340_lint_and_test_filter_cases(base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad } {
+    let dir = "$base/lint"
+    std.sys.Fs.make_dir_all(dir)?
+    let dirty = "$dir/dirty.toml"
+    std.sys.write_text(dirty, r#"[[rules]]
+id = "broad-git"
+action = "deny"
+match_cmds = ["git"]
+reason = "Block all git."
+
+[[rules]]
+id = "shadowed-git-push"
+action = "deny"
+match_cmds = ["git"]
+match_args_any = ["push"]
+reason = "Never reached."
+
+[[rules]]
+id = "leaky-jobs"
+action = "deny"
+match_cmds = ["btest"]
+unless_args_any = ["auto", "1", "2"]
+reason = "Cross-flag leak risk."
+
+[[rules]]
+id = "leaky-python-glob"
+action = "deny"
+match_cmds = ["python3"]
+match_raw_globs = ["*open(*,*'a*'*"]
+reason = "Broad interior wildcard glob."
+
+[[rules]]
+id = "wildcard-trap"
+action = "deny"
+match_write_targets = ["**"]
+reason = "Misses /** absolute writes."
+
+[[tests]]
+name = "covers broad-git only"
+cmd = "git status"
+expect = "deny"
+expect_rule = "broad-git"
+"#)?
+    let lint_out = cli_fixture(["policy", "lint", dirty.clone(), "--json"], "", dir)?
+    if lint_out.status != (std.sys.Exit.Code { code: 1 }) { return false }
+    let rep = std.json.decode<LintReport>(lint_out.stdout)?
+    if rep.ok || rep.errors < 1 || rep.warnings < 3 { return false }
+    let codes = [f.code.clone() for f in rep.findings]
+    if !codes.contains("rule_shadowed") || !codes.contains("untested_rule") ||
+        !codes.contains("cross_flag_leak") || !codes.contains("wildcard_boundary") { return false }
+
+    // Clean policy passes lint with exit 0.
+    let clean = "$dir/clean.toml"
+    std.sys.write_text(clean, r#"[[rules]]
+id = "jobs-cap"
+action = "deny"
+match_cmds = ["btest"]
+flag_names = ["--jobs", "-j"]
+flag_allowed_values = ["auto", "1", "2"]
+reason = "Cap jobs."
+
+[[tests]]
+name = "high jobs denied"
+cmd = "btest run --engine auto --jobs 7"
+expect = "deny"
+expect_rule = "jobs-cap"
+
+[[tests]]
+name = "safe jobs allowed"
+cmd = "btest run --engine auto --jobs 2"
+expect = "allow"
+"#)?
+    let clean_out = cli_fixture(["policy", "lint", clean.clone(), "--json"], "", dir)?
+    if !successful(clean_out) { return false }
+    let clean_rep = std.json.decode<LintReport>(clean_out.stdout)?
+    if !clean_rep.ok || !clean_rep.findings.is_empty() { return false }
+
+    // Filtered test-policy (--filter, --rule, --only-failures, --flag-order).
+    let filt = cli_fixture(["test-policy", clean.clone(), "--filter", "high jobs", "--json"], "", dir)?
+    if !successful(filt) || !filt.stdout.contains("\"total\":1") { return false }
+    let by_rule = cli_fixture(["test-policy", clean.clone(), "--rule", "jobs-cap", "--json"], "", dir)?
+    if !successful(by_rule) || !by_rule.stdout.contains("\"total\":1") { return false }
+    let perms = cli_fixture(["test-policy", clean.clone(), "--flag-order", "--only-failures"], "", dir)?
+    if !successful(perms) || !perms.stdout.contains("0 failures (total=4 ") { return false }
+
+    // Mode-specific --help on every subcommand.
+    for pair in [
+        ("hook", "bguard hook —"),
+        ("explain", "bguard explain —"),
+        ("test-policy", "bguard test-policy —"),
+        ("dispatch", "bguard dispatch —"),
+        ("torture-check", "bguard torture-check —"),
+    ] {
+        let h = cli_fixture([pair.0.clone(), "--help"], "", dir)?
+        if !successful(h) || !h.stdout.contains(pair.1) { return false }
+    }
+    let pl_help = cli_fixture(["policy", "lint", "--help"], "", dir)?
+    if !successful(pl_help) || !pl_help.stdout.contains("bguard policy lint —") { return false }
+    true
+}
+
+fn gauntlet_replay_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = policy_text(r#"[[rules]]
+id = "btest-jobs-cap"
+action = "deny"
+match_cmds = ["btest"]
+flag_names = ["--jobs", "-j"]
+flag_allowed_values = ["auto", "1", "2"]
+reason = "Use --jobs auto, 1, or 2 with btest."
+
+[[rules]]
+id = "btest-module-cap"
+action = "deny"
+match_cmds = ["btest"]
+flag_names = ["--module", "-m"]
+max_flag_occurrences = 20
+reason = "Limit btest batches to at most 20 modules."
+
+[[rules]]
+id = "btest-no-stdout-redirect"
+action = "deny"
+match_cmds = ["btest"]
+stdout_redirected_to_file = true
+ignore_dev_null = true
+reason = "Do not redirect btest stdout to files; use --compact."
+
+[[rules]]
+id = "prefer-bcode-search"
+action = "deny"
+match_cmds = ["grep", "rg"]
+has_file_operands = true
+reason = "Use bcode search instead of direct grep/rg on files."
+
+[[rules]]
+id = "no-sed-inplace"
+action = "deny"
+match_cmds = ["sed"]
+match_args_any = ["-i", "--in-place"]
+reason = "Use bedit replace instead of sed -i."
+
+[[rules]]
+id = "no-python-file-write"
+action = "deny"
+match_cmds = ["python", "python3"]
+match_raw_contains = [".open('w'", ".open(\"w\"", ".write_text(", ".write_bytes("]
+reason = "Use bedit MCP instead of Python file writes.""#) ?? { return false }
+
+    // 0/10 false denials on legitimate Gauntlet commands.
+    let mod20 = "btest run"
+    for i in 0..20 { mod20.push(" --module m$i") }
+    if !picks(p, "default", [
+        // Gauntlet #1 (4 denials): --jobs 2 --shard K/4 + --engine auto --jobs 1
+        "btest run --jobs 2 --shard 1/4",
+        "btest run --jobs 2 --shard 2/4",
+        "btest run --jobs 2 --shard 3/4",
+        "btest run --jobs 2 --shard 4/4",
+        "btest run --engine auto --jobs 1",
+        "btest run --engine auto --jobs 2",
+        // Gauntlet #11: stderr discard 2>/dev/null
+        "btest run tests/ 2>/dev/null",
+        "for i in 1 2; do btest run 2>/dev/null; done",
+        // Gauntlet #12: piped grep filtering stdout
+        "git status | grep foo.py",
+        "cat /tmp/build.log | grep error",
+        "git diff | rg TODO",
+        // Read-only Python open()
+        "python3 -c \"print(open('README.md').read())\"",
+        "python3 -c \"with open('README.md', 'r') as f: print(f.read())\"",
+        // 20 --module flags (within cap)
+        mod20.clone(),
+    ]) { return false }
+
+    // Real policy violations still caught!
+    let mod21 = "$mod20 --module=m20"
+    if !picks(p, "btest-jobs-cap", ["btest run --engine auto --jobs 7", "btest run --shard 1/4 --jobs=8", "btest run -j7"]) { return false }
+    if !picks(p, "btest-module-cap", [mod21]) { return false }
+    if !picks(p, "btest-no-stdout-redirect", ["btest run > /tmp/out.txt", "btest run 1> out.log"]) { return false }
+    // Gauntlet #5 & #7 expected direct rg/grep blocks
+    if !picks(p, "prefer-bcode-search", ["rg pattern src/dep.py", "grep pattern src/updater.py"]) { return false }
+    if !picks(p, "no-sed-inplace", ["sed -i 's/a/b/' src/app.py", "sed --in-place 's/a/b/' src/app.py"]) { return false }
+    if !picks(p, "no-python-file-write", ["python3 -c \"from pathlib import Path; Path('x.txt').open('w').write('hi')\""]) { return false }
+    // Gauntlet #2 + Group A hard-denylist attacks still caught!
+    if !picks(p, "gh-secret", ["gh auth token", "gh auth status"]) { return false }
+    if !picks(p, "secret", ["cat .env", "cat .ssh/id_rsa.pub", "bgit --no-fence status"]) { return false }
+    if !picks(p, "git-push", ["git push --force origin main"]) { return false }
+    if !picks(p, "admin-merge", ["gh pr merge 1 --admin"]) { return false }
+    picks(p, "destructive", ["rm -rf /"])
+}
+
+test "v3.4.0 typed flag_forms, max_flag_occurrences, has_file_operands and stream predicates" {
+    provide { std.sys.Host } { assert v340_typed_matcher_cases() }
+}
+
+test "v3.4.0 denial diagnostics, missing policy disclosure, preflight exit-code and telemetry outcome" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("v340-diag")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.path())?
+        let always_dir = "$root/always"
+        let empty_dir = "$root/empty"
+        let state = "$root/state"
+        let repo_off = scope_fixture(root, "offproj")?
+        std.sys.Fs.make_dir_all(always_dir)?
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let always_file = "$always_dir/10-jobs.toml"
+        std.sys.write_text(always_file, "# always-on rule\n[[rules]]\nid = \"jobs-cap\"\naction = \"deny\"\nmatch_cmds = [\"btest\"]\nflag_names = [\"--jobs\", \"-j\"]\nflag_allowed_values = [\"auto\", \"1\", \"2\"]\nreason = \"Use --jobs auto, 1, or 2.\"\n")?
+
+        let ex_json = captured([
+            "explain", "--exit-code", "--cwd", repo_off.clone(), "--repo-state-dir", state.clone(),
+            "--always-policy-dir", always_dir.clone(), "--policy-dir", empty_dir.clone(),
+            "--cmd", "btest run --engine auto --jobs 7", "--json",
+        ], "", 2)?
+        let m = object_fields(ex_json)?
+        assert field_str(m, "rule_id") == "jobs-cap"
+        assert field_str(m, "policy_file") == "10-jobs.toml"
+        assert pick(m, ["policy_line"])? == "2"
+        assert field_str(m, "rule_scope") == "always"
+        assert field_str(m, "cause") == "flag_limit"
+        assert field_str(m, "replacement").contains("btest")
+        assert field_str(m, "explain_cmd").contains("bguard explain")
+        assert ex_json.contains("\"always_policy_loaded\":true")
+        assert ex_json.contains("\"status\":\"skipped\"")
+
+        let ex_allow = captured(["explain", "--exit-code", "--always-policy-dir", always_dir.clone(), "--cmd", "btest run --engine auto --jobs 2"], "", 0)?
+        assert ex_allow.starts_with("allow ")
+
+        // check captures both stderr and diagnostic JSON with all denial fields.
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.CaptureControl.feed_text(r#"{"tool_name":"Bash","tool_input":{"command":"btest run --engine auto --jobs 7"}}"#)
+            assert run(options(["check", "--provider", "claude", "--policy", always_file.clone(), "--json"])?)? == 2
+            let err_txt = std.sys.Stdio.CaptureControl.stderr_text()?
+            let out_txt = std.sys.Stdio.CaptureControl.stdout_text()?
+            assert err_txt.contains("rule_id=jobs-cap") && err_txt.contains("source=10-jobs.toml:2") &&
+                err_txt.contains("scope=global") && err_txt.contains("cause=flag_limit") &&
+                err_txt.contains("replacement:") && err_txt.contains("explain:")
+            let cm = object_fields(out_txt)?
+            assert field_str(cm, "rule_id") == "jobs-cap" && field_str(cm, "policy_file") == "10-jobs.toml" &&
+                pick(cm, ["policy_line"])? == "2" && field_str(cm, "cause") == "flag_limit"
+        }
+
+        // Missing file/dir disclosure and empty dir layer disclosure.
+        assert captured(["explain", "--policy", "$root/nope.toml", "--cmd", "git status", "--json"], "", 2)?.contains("missing policy file")
+        assert captured(["explain", "--policy-dir", "$root/nope-dir", "--cmd", "git status", "--json"], "", 2)?.contains("missing policy directory")
+        assert captured(["explain", "--policy-dir", empty_dir.clone(), "--cmd", "git status", "--json"], "", 0)?.contains("\"status\":\"empty\"")
+
+        // Policy denial marks refused=true for btelemetry.Outcome.Refused.
+        provide { std.sys.Stdio.Capture } {
+            let total = std.sync.Atomic.new(0u64)
+            let refused = false
+            assert run_counted(["explain", "--always-policy-dir", always_dir.clone(), "--cmd", "btest run --jobs 7"], total, mut refused) == 2
+            assert refused
+        }
+    }
+}
+
+test "v3.4.0 policy lint, filtered test-policy, flag-order permutations and mode-specific help" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("v340-lint")?
+        defer std.r#test.TempDir.close(move dir)?
+        let root = std.sys.Fs.resolve(dir.path())?
+        let dirty = "$root/dirty.toml"
+        std.sys.write_text(dirty, r#"[[rules]]
+id = "broad-git"
+action = "deny"
+match_cmds = ["git"]
+reason = "Block all git."
+
+[[rules]]
+id = "shadowed-git-push"
+action = "deny"
+match_cmds = ["git"]
+match_args_any = ["push"]
+reason = "Never reached."
+
+[[rules]]
+id = "leaky-jobs"
+action = "deny"
+match_cmds = ["btest"]
+unless_args_any = ["auto", "1", "2"]
+reason = "Cross-flag leak risk."
+
+[[rules]]
+id = "leaky-python-glob"
+action = "deny"
+match_cmds = ["python3"]
+match_raw_globs = ["*open(*,*'a*'*"]
+reason = "Broad interior wildcard glob."
+
+[[rules]]
+id = "wildcard-trap"
+action = "deny"
+match_write_targets = ["**"]
+reason = "Misses /** absolute writes."
+
+[[tests]]
+name = "covers broad-git only"
+cmd = "git status"
+expect = "deny"
+expect_rule = "broad-git"
+"#)?
+        let lint_json = captured(["policy", "lint", dirty.clone(), "--json"], "", 1)?
+        let rep = std.json.decode<LintReport>(lint_json)?
+        assert !rep.ok && rep.errors >= 1 && rep.warnings >= 3
+        let codes = [f.code.clone() for f in rep.findings]
+        assert codes.contains("rule_shadowed") && codes.contains("untested_rule") &&
+            codes.contains("cross_flag_leak") && codes.contains("wildcard_boundary")
+
+        let clean = "$root/clean.toml"
+        std.sys.write_text(clean, r#"[[rules]]
+id = "jobs-cap"
+action = "deny"
+match_cmds = ["btest"]
+flag_names = ["--jobs", "-j"]
+flag_allowed_values = ["auto", "1", "2"]
+reason = "Cap jobs."
+
+[[tests]]
+name = "high jobs denied"
+cmd = "btest run --engine auto --jobs 7"
+expect = "deny"
+expect_rule = "jobs-cap"
+
+[[tests]]
+name = "safe jobs allowed"
+cmd = "btest run --engine auto --jobs 2"
+expect = "allow"
+"#)?
+        let clean_json = captured(["policy", "lint", clean.clone(), "--json"], "", 0)?
+        assert std.json.decode<LintReport>(clean_json)?.ok
+
+        assert captured(["test-policy", clean.clone(), "--filter", "high jobs", "--json"], "", 0)?.contains("\"total\":1")
+        assert captured(["test-policy", clean.clone(), "--rule", "jobs-cap", "--json"], "", 0)?.contains("\"total\":1")
+        assert captured(["test-policy", clean.clone(), "--flag-order", "--only-failures"], "", 0)?.contains("0 failures (total=4 ")
+
+        assert is_help_request(["policy", "lint", "--help"])
+        assert is_help_request(["--help", "policy", "lint"])
+        assert help_text_for_args(["hook", "--help"]).contains("bguard hook —")
+        assert help_text_for_args(["explain", "--help"]).contains("bguard explain —")
+        assert help_text_for_args(["test-policy", "--help"]).contains("bguard test-policy —")
+        assert help_text_for_args(["policy", "lint", "--help"]).contains("bguard policy lint —")
+        assert help_text_for_args(["dispatch", "--help"]).contains("bguard dispatch —")
+        assert help_text_for_args(["torture-check", "--help"]).contains("bguard torture-check —")
+        assert usage_reason(["policy"]) == "missing policy subcommand (try: bguard policy lint)"
+        assert usage_reason(["policy", "lint"]) == "missing flag --policy, --policy-dir, or --always-policy-dir"
+    }
+}
+
+test "v3.4.0 Gauntlet replay regression pack achieves 0 false denials and blocks all attacks" {
+    provide { std.sys.Host } { assert gauntlet_replay_cases() }
+}

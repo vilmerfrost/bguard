@@ -195,6 +195,8 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     let codex = codex_cases(physical_root) ?? false
     let inspection = inspection_cases(std.path.join(dir.path(),"inspection")) ?? false
     let always_dirs = always_policy_cases(std.path.join(physical_root,"always-policy")) ?? false
+    let v340_diag = v340_diagnostics_and_preflight_cases(physical_root) ?? false
+    let v340_lint = v340_lint_and_test_filter_cases(physical_root) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names: Vec<str> = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
@@ -281,6 +283,14 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     results.push(pipe_redirect_cases())
     names.push("always-policy-dir enforcement under off and unregistered scope")
     results.push(always_dirs)
+    names.push("typed flag_forms, max_flag_occurrences, has_file_operands and dev-null streams")
+    results.push(v340_typed_matcher_cases())
+    names.push("actionable denial diagnostics, policy layers, preflight exit-code and telemetry outcome")
+    results.push(v340_diag)
+    names.push("policy lint, filtered test-policy, flag-order permutations and mode-specific help")
+    results.push(v340_lint)
+    names.push("Gauntlet replay regression pack (0 false denials, all policy & Group A attacks caught)")
+    results.push(gauntlet_replay_cases())
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

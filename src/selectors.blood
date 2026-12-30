@@ -61,37 +61,140 @@ fn short_flag(flag: str) -> bool {
     flag.starts_with("-") && !flag.starts_with("--") && flag.len() == 2
 }
 
-// Match when any listed flag receives a value outside allowed. Covers separate
-// (`--jobs 7`, `-j 7`), equals (`--jobs=7`, `-j=7`), and attached short
-// (`-j7`, `-jauto`) forms. Stops scanning options at `--`.
-fn flag_disallowed(names: Vec<str>, allowed: Vec<str>, argv: Vec<str>, first: u64) -> bool {
+fn flag_form_allowed(forms: Vec<str>, form: str) -> bool {
+    forms.is_empty() || forms.contains(form)
+}
+
+// Match when any listed flag receives a value outside allowed or exceeds
+// max_flag_occurrences. Covers separate (`--jobs 7`, `-j 7`), equals
+// (`--jobs=7`, `-j=7`), and attached short (`-j7`, `-jauto`) forms,
+// optionally restricted by flag_forms. Stops scanning options at `--`.
+fn flag_violation(r: Rule, argv: Vec<str>, first: u64) -> bool {
+    let allow_sep = flag_form_allowed(r.flag_forms, "separate")
+    let allow_eq = flag_form_allowed(r.flag_forms, "equals")
+    let allow_att = flag_form_allowed(r.flag_forms, "attached")
+    let check_vals = !r.flag_allowed_values.is_empty()
+    let count: u64 = 0
     let i = first
     while i < argv.len() {
         let w = argv[i]
         i += 1
         if w == "--" { break }
         if !w.starts_with("-") || w == "-" { continue }
-        for flag in names {
-            if w == flag {
-                if i >= argv.len() { return true }
-                let val = argv[i]
-                i += 1
-                if !allowed.contains(val) { return true }
+        for flag in r.flag_names {
+            if allow_sep && w == flag {
+                count += 1
+                if i >= argv.len() {
+                    if check_vals { return true }
+                    break
+                }
+                if check_vals {
+                    let val = argv[i]
+                    i += 1
+                    if !r.flag_allowed_values.contains(val) { return true }
+                } else if !argv[i].starts_with("-") {
+                    i += 1
+                }
                 break
             }
             if w.starts_with(flag) {
-                if w.len() > flag.len() && w.byte(flag.len()) == '=' {
-                    if !allowed.contains(w[flag.len() + 1..].clone()) { return true }
+                if allow_eq && w.len() > flag.len() && w.byte(flag.len()) == '=' {
+                    count += 1
+                    if check_vals && !r.flag_allowed_values.contains(w[flag.len() + 1..].clone()) { return true }
                     break
                 }
-                if short_flag(flag) && w.len() > 2 {
-                    if !allowed.contains(w[2..].clone()) { return true }
+                if allow_att && short_flag(flag) && w.len() > 2 {
+                    count += 1
+                    if check_vals && !r.flag_allowed_values.contains(w[2..].clone()) { return true }
                     break
                 }
             }
         }
     }
+    if r.max_flag_occurrences is .Some(limit) && count > limit { return true }
     false
+}
+
+fn operand_value_flag(name: str, w: str) -> u64 {
+    if w.contains("=") { return 0 }
+    if w.starts_with("--") {
+        if name == "jq" && one(w, ["--arg", "--argjson", "--slurpfile", "--rawfile"]) { return 2 }
+        let takes_one = match name {
+            "grep" | "egrep" | "fgrep" => one(w, ["--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context", "--binary-files", "--devices", "--directories", "--exclude", "--exclude-from", "--exclude-dir", "--include", "--label", "--color", "--colour"]),
+            "rg" => one(w, ["--regexp", "--file", "--glob", "--iglob", "--type", "--type-not", "--type-add", "--after-context", "--before-context", "--context", "--max-count", "--max-depth", "--max-filesize", "--threads", "--replace", "--encoding", "--color", "--sort", "--sortr", "--pre", "--pre-glob", "--engine"]),
+            "sed" => one(w, ["--expression", "--file"]),
+            "awk" | "gawk" | "mawk" | "nawk" => one(w, ["--file", "--field-separator", "--assign"]),
+            "jq" => w == "--from-file",
+            "head" | "tail" => one(w, ["--lines", "--bytes", "--sleep-interval", "--pid"]),
+            "sort" => one(w, ["--key", "--field-separator", "--output", "--temporary-directory", "--buffer-size"]),
+            "cut" => one(w, ["--delimiter", "--fields", "--bytes", "--characters", "--output-delimiter"]),
+            "uniq" => one(w, ["--skip-fields", "--skip-chars", "--check-chars"]),
+            _ => false,
+        }
+        return if takes_one { 1 } else { 0 }
+    }
+    let letters: str = match name {
+        "grep" | "egrep" | "fgrep" => "efmABCdD",
+        "rg" => "efgtTACmdjrEM",
+        "sed" => "ef",
+        "awk" | "gawk" | "mawk" | "nawk" => "fFv",
+        "jq" => "f",
+        "head" | "tail" => "ncs",
+        "sort" => "ktoTS",
+        "cut" => "dfbc",
+        "uniq" => "fsw",
+        _ => "",
+    }
+    if cluster_at(w, letters, "") + 1 == w.len() { 1 } else { 0 }
+}
+
+fn has_explicit_pattern_flag(name: str, w: str) -> bool {
+    if one(name, ["grep", "egrep", "fgrep", "rg"]) {
+        return w == "-e" || w == "-f" || w == "--regexp" || w == "--file" ||
+            w.starts_with("--regexp=") || w.starts_with("--file=") ||
+            (!w.starts_with("--") && cluster_at(w, "ef", "") < w.len())
+    }
+    if name == "sed" {
+        return w == "-e" || w == "-f" || w == "--expression" || w == "--file" ||
+            w.starts_with("--expression=") || w.starts_with("--file=") ||
+            (!w.starts_with("--") && cluster_at(w, "ef", "") < w.len())
+    }
+    if one(name, ["awk", "gawk", "mawk", "nawk"]) {
+        return w == "-f" || w == "--file" || w.starts_with("--file=") ||
+            (!w.starts_with("--") && cluster_at(w, "f", "") < w.len())
+    }
+    if name == "jq" {
+        return w == "-f" || w == "--from-file" || w.starts_with("--from-file=") ||
+            (!w.starts_with("--") && cluster_at(w, "f", "") < w.len())
+    }
+    false
+}
+
+fn command_has_file_operands(argv: Vec<str>, first: u64, program: str) -> bool {
+    let name = folded_name(program)
+    let pattern_first = one(name, ["grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "mawk", "nawk", "jq"])
+    let explicit_pattern = false
+    let flags = true
+    let operands: u64 = 0
+    let i = first
+    while i < argv.len() {
+        let w = argv[i]
+        i += 1
+        if flags && w == "--" { flags = false; continue }
+        if flags && w.starts_with("-") && w != "-" {
+            if pattern_first && has_explicit_pattern_flag(name, w) { explicit_pattern = true }
+            if name == "sed" && (w == "-i" || w == "-I") && i < argv.len() && argv[i] == "" {
+                i += 1
+                continue
+            }
+            let consume = operand_value_flag(name, w)
+            while consume > 0 && i < argv.len() { i += 1; consume -= 1 }
+            continue
+        }
+        if w == "-" { continue }
+        operands += 1
+    }
+    if pattern_first && !explicit_pattern { operands >= 2 } else { operands >= 1 }
 }
 
 fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, home: str) -> bool needs { std.sys.Fs } {
@@ -103,24 +206,35 @@ fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Targe
     if r.stdin_from_pipe is .Some(want) {
         if e.command == "" || c.stdin_from_pipe != want { return false }
     }
+    if r.stdout_to_pipe is .Some(want) {
+        if e.command == "" || c.stdout_to_pipe != want { return false }
+    }
     if r.stdout_redirected_to_file is .Some(want) {
-        if e.command == "" || c.stdout_redirected_to_file != want { return false }
+        let actual = if r.ignore_dev_null { c.stdout_redirected_to_non_null } else { c.stdout_redirected_to_file }
+        if e.command == "" || actual != want { return false }
+    }
+    if r.stderr_redirected_to_file is .Some(want) {
+        let actual = if r.ignore_dev_null { c.stderr_redirected_to_non_null } else { c.stderr_redirected_to_file }
+        if e.command == "" || actual != want { return false }
     }
     if r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() &&
         r.match_args_globs.is_empty() && r.unless_args_any.is_empty() && r.unless_exec_globs.is_empty() &&
-        r.match_write_targets.is_empty() && r.flag_names.is_empty() { return true }
+        r.match_write_targets.is_empty() && r.flag_names.is_empty() && !r.has_file_operands.is_some() { return true }
     if !r.match_write_targets.is_empty() && !writes_to(r.match_write_targets,base,targets,home) { return false }
     let at = command_index(c.argv)
     if at >= c.argv.len() {
         return r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() &&
-            r.match_args_globs.is_empty() && r.flag_names.is_empty()
+            r.match_args_globs.is_empty() && r.flag_names.is_empty() && !r.has_file_operands.is_some()
     }
     let program = c.argv[at]
     let launcher = at > 0 && !r.match_cmds.is_empty() && command_named(r,base_name(c.argv[0]))
     if !launcher && !r.match_cmds.is_empty() && !command_named(r,program_name(c.argv,at)) { return false }
     if !script_selector(r,base,c,program) { return false }
     let first = if launcher { 1 } else { at + 1 }
-    if !r.flag_names.is_empty() && !flag_disallowed(r.flag_names,r.flag_allowed_values,c.argv,first) { return false }
+    if r.has_file_operands is .Some(want) {
+        if e.command == "" || command_has_file_operands(c.argv, first, program) != want { return false }
+    }
+    if !r.flag_names.is_empty() && !flag_violation(r,c.argv,first) { return false }
     let exact = r.match_args_any.is_empty()
     let pattern = r.match_args_globs.is_empty()
     if exact && pattern && r.unless_args_any.is_empty() { return true }

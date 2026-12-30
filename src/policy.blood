@@ -12,9 +12,17 @@ pub struct Rule {
     match_write_targets: Vec<str> = [],
     flag_names: Vec<str> = [],
     flag_allowed_values: Vec<str> = [],
+    flag_forms: Vec<str> = [],
+    max_flag_occurrences: Option<u64> = .None,
+    has_file_operands: Option<bool> = .None,
     stdin_from_pipe: Option<bool> = .None,
+    stdout_to_pipe: Option<bool> = .None,
     stdout_redirected_to_file: Option<bool> = .None,
+    stderr_redirected_to_file: Option<bool> = .None,
+    ignore_dev_null: bool = false,
     id: str = "", action: str = "", reason: str = "", deny_code: str = "",
+    cause: str = "", replacement: str = "",
+    source_file: str = "", source_line: u64 = 0, rule_scope: str = "",
     match_exec_sha256: str = "", require_exec_outside_cwd: bool = false,
     deny_if_dir_nonempty: str = "",
     exec: str = "", allow_secret_globs: Vec<str> = [],
@@ -36,7 +44,8 @@ pub struct Policy {
     // Supplied by the host only. No TOML or event field can set this.
     image: Option<std.sys.FileId> = .None,
     // off marks a repository whose scope skips policy, as opposed to no policy.
-    loaded: bool = false, off: bool = false, scope: str = "scope_on",
+    loaded: bool = false, always_loaded: bool = false, off: bool = false, scope: str = "scope_on",
+    layers: Vec<PolicyLayer> = [],
     escalations: Vec<Escalation> = [],
     rules: Vec<Rule> = [],
     cases: Vec<ToolEvent> = [],
@@ -48,12 +57,23 @@ pub struct Verdict {
     rule: str = "default",
     deny_code: str = "",
     reason: str = "no denial matched",
+    rule_id: str = "",
+    policy_file: str = "",
+    policy_line: u64 = 0,
+    rule_scope: str = "",
+    cause: str = "",
+    replacement: str = "",
+    explain_cmd: str = "",
     commands: Vec<Command> = [],
     escalate: bool = false, escalate_rule: str = "",
 }
 
 fn deny(id: str, reason: str) -> Verdict {
-    Verdict { action: "deny", rule: id.clone(), deny_code: id.clone(), reason: reason.clone() }
+    let cause = classify_builtin_cause(id)
+    Verdict {
+        action: "deny", rule: id.clone(), deny_code: id.clone(), reason: reason.clone(),
+        rule_id: id.clone(), rule_scope: "hard_denylist", cause,
+    }
 }
 
 // Keep example env files and public SSH keys fenced despite bsafe exceptions.
@@ -430,7 +450,20 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -
         if hit {
             let active = triggered(r,root) ?? { return deny("predicate","cannot inspect rule condition") }
             if !active { continue }
-            let v = Verdict { action: r.action.clone(), rule: r.id.clone(), reason: if r.reason != "" { r.reason.clone() } else if r.action == "allow" { "Allowed by policy rule ${r.id}" } else { "Restricted by policy rule ${r.id}. Ask the policy owner for the permitted workflow." }, deny_code: r.deny_code.clone() }
+            let cause = if r.action == "allow" { "" } else { classify_rule_cause(r, e) }
+            let rule_scope = if r.rule_scope != "" { r.rule_scope.clone() } else { "global" }
+            let v = Verdict {
+                action: r.action.clone(),
+                rule: r.id.clone(),
+                reason: if r.reason != "" { r.reason.clone() } else if r.action == "allow" { "Allowed by policy rule ${r.id}" } else { "Restricted by policy rule ${r.id}. Ask the policy owner for the permitted workflow." },
+                deny_code: r.deny_code.clone(),
+                rule_id: r.id.clone(),
+                policy_file: r.source_file.clone(),
+                policy_line: r.source_line,
+                rule_scope,
+                cause,
+                replacement: if r.action == "allow" { "" } else { r.replacement.clone() },
+            }
             if v.action == "deny" { return v }
             if !selected || (best.action == "allow" && v.action == "defer") { best = move v; selected = true }
         }
@@ -475,5 +508,11 @@ fn evaluate_event(e: ToolEvent, p: Policy, mut dest: Destinations) -> Verdict ne
     } else if e.file_path == "" { return deny("event","empty event") }
     let result = decide(e,p,cmds,mut dest)
     result.commands = move cmds
+    if result.action != "allow" {
+        if result.rule_id == "" { result.rule_id = result.rule.clone() }
+        if result.rule_scope == "" { result.rule_scope = "hard_denylist" }
+        if result.cause == "" { result.cause = classify_builtin_cause(if result.deny_code != "" { result.deny_code.clone() } else { result.rule.clone() }) }
+        if result.replacement == "" { result.replacement = suggest_replacement(result.cause, result, e) }
+    }
     result
 }

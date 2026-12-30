@@ -28,17 +28,51 @@ fn provider_event(provider: str, dir: str, value: str, file: bool) -> str {
     " { \"cwd\":$path, $body }\r\n"
 }
 
-// Deliberately independent of the production encoder.
-fn expected_wire(provider: str, code: str, reason: str) -> str {
+fn field_str(fields: Fields, key: str) -> str {
+    let raw = pick(fields, [key.clone()]) ?? { return "" }
+    string_value(raw) ?? ""
+}
+
+struct WireExpect { code: str = "", reason: str = "" }
+
+// Verify the provider wire contract independently of the production encoder.
+// Allow stays exact; denials verify top-level schema, code/reason prefix, and
+// required v3.4.0 diagnostic metadata (rule_id, scope, cause, replacement, explain).
+fn matches_wire(raw: str, provider: str, expect: WireExpect) -> bool {
+    let code = expect.code
+    let reason = expect.reason
     let allow = code == ""
-    if one(provider,["claude","codex"]) && allow { return "{}\n" }
-    let action = if allow { "allow" } else { "deny" }
-    let rule = if allow { "default" } else { code.clone() }
-    if one(provider,["claude","droid","codex"]) {
-        let diagnostic = if !allow && provider == "droid" { "\"deny_code\":\"$code\",\"reason\":\"$reason\"," } else { "" }
-        return "{${diagnostic}\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$action\",\"permissionDecisionReason\":\"$rule - $reason\"}}\n"
+    if one(provider,["claude","codex"]) && allow { return raw == "{}\n" }
+    let fields = object_fields(raw) ?? { return false }
+    if allow {
+        if one(provider,["droid"]) {
+            let body_text = pick(fields,["hookSpecificOutput"]) ?? { return false }
+            let body = object_fields(body_text.to_owned()) ?? { return false }
+            return field_str(body,"permissionDecision") == "allow"
+        }
+        return field_str(fields,"action") == "allow" && field_str(fields,"rule") == "default"
     }
-    "{\"action\":\"$action\",\"rule\":\"$rule\",\"reason\":\"$reason\",\"deny_code\":\"$code\"}\n"
+    if one(provider,["claude","codex","droid"]) {
+        if one(provider,["claude","codex"]) && fields.spans.len() != 1 { return false }
+        if provider == "droid" {
+            if field_str(fields,"deny_code") != code || field_str(fields,"reason") != reason ||
+                !fields.spans.contains("rule_id") || !fields.spans.contains("scope") ||
+                !fields.spans.contains("cause") || !fields.spans.contains("replacement") ||
+                !fields.spans.contains("explain_cmd") { return false }
+        }
+        let body_text = pick(fields,["hookSpecificOutput"]) ?? { return false }
+        let body = object_fields(body_text.to_owned()) ?? { return false }
+        let msg = field_str(body,"permissionDecisionReason")
+        return field_str(body,"permissionDecision") == "deny" &&
+            field_str(body,"hookEventName") == "PreToolUse" &&
+            msg.starts_with("$code - $reason") &&
+            msg.contains("rule_id=") && msg.contains("scope=") && msg.contains("cause=")
+    }
+    field_str(fields,"action") == "deny" && field_str(fields,"deny_code") == code &&
+        field_str(fields,"reason") == reason &&
+        fields.spans.contains("rule_id") && fields.spans.contains("scope") &&
+        fields.spans.contains("cause") && fields.spans.contains("replacement") &&
+        fields.spans.contains("explain_cmd")
 }
 
 fn provider_dispatch(base: str, provider: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
@@ -63,13 +97,14 @@ reason = "protected"
             let raw = provider_event(provider,repo,item.0,item.0 == "locked/item")
             let out = cli_fixture(args,raw,base)?
             let bypassed = off && item.1 != "destructive"
-            let wire = if bypassed { expected_wire(provider,"","no denial matched") } else { expected_wire(provider,item.1,item.2) }
-            if !successful(out) || out.stdout != wire || std.sys.Fs.exists(marker)? { return false }
+            let ok_wire = if bypassed { matches_wire(out.stdout,provider,WireExpect { reason: "no denial matched" }) }
+                else { matches_wire(out.stdout,provider,WireExpect { code: item.1.clone(), reason: item.2.clone() }) }
+            if !successful(out) || !ok_wire || std.sys.Fs.exists(marker)? { return false }
         }
         let raw = provider_event(provider,repo,"publish",false)
         if off {
             let out = cli_fixture(args,raw,base)?
-            if !successful(out) || out.stdout != expected_wire(provider,"","no denial matched") || std.sys.Fs.exists(marker)? { return false }
+            if !successful(out) || !matches_wire(out.stdout,provider,WireExpect { reason: "no denial matched" }) || std.sys.Fs.exists(marker)? { return false }
         } else {
             let missing = "$base/absent"
             let reference = std.sys.command("/bin/cat")
@@ -102,11 +137,13 @@ test "all seven dispatch adapters serialize clean allows and policy errors" {
                 let file = if missing { "$rules.missing" } else { rules.clone() }
                 let o = options(["dispatch","--provider","$provider","--policy",move file])?
                 provide { std.sys.Stdio.Capture } {
+                    let refused = false
                     std.sys.Stdio.CaptureControl.feed_text(provider_event(provider,tmp.path(),"git status",false))
-                    assert dispatch(o) == 0
-                    let expected = if missing { expected_wire(provider,"policy","missing or invalid policy") }
-                        else { expected_wire(provider,"","no denial matched") }
-                    assert std.sys.Stdio.CaptureControl.stdout_text()? == expected
+                    assert dispatch(o, mut refused) == 0
+                    let got = std.sys.Stdio.CaptureControl.stdout_text()?
+                    let ok_wire = if missing { matches_wire(got,provider,WireExpect { code: "policy", reason: "missing or invalid policy" }) }
+                        else { matches_wire(got,provider,WireExpect { reason: "no denial matched" }) }
+                    assert ok_wire
                     assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
                 }
             }

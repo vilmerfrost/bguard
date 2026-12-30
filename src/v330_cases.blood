@@ -75,9 +75,7 @@ fn diff_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { s
 }
 
 fn codex_block(raw: str, code: str, reason: str) -> bool {
-    let fields = object_fields(raw) ?? { return false }
-    fields.spans.len() == 1 && fields.spans.contains("hookSpecificOutput") &&
-        raw == expected_wire("codex",code,reason)
+    matches_wire(raw, "codex", WireExpect { code: code.clone(), reason: reason.clone() })
 }
 
 fn codex_cases(root: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Invalid, std.json.Bad } {

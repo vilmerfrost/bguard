@@ -1,4 +1,4 @@
-# bguard v3.3.0 — Zero-Friction Hard-Denylist
+# bguard v3.4.0 — Zero-Friction Hard-Denylist
 # All seven providers allow ordinary commands by default. These local rules add restrictions.
 
 [[rules]]
@@ -327,4 +327,54 @@ expect_rule = "no-cat-file-redirect"
 name = "cat stderr redirect allowed"
 cmd = "cat README.md 2>/dev/null"
 expect = "allow"
+
+# Flag occurrence limits and file-operand detection.
+[[rules]]
+id = "btest-module-cap"
+action = "deny"
+match_cmds = ["btest"]
+flag_names = ["--module", "-m"]
+max_flag_occurrences = 20
+cause = "flag_limit"
+replacement = "btest run --jobs auto --compact"
+reason = "Limit repeated --module flags to 20 per invocation."
+
+[[rules]]
+id = "direct-rg-files"
+action = "deny"
+match_cmds = ["rg"]
+has_file_operands = true
+cause = "blood_first"
+replacement = "bcode search <pattern> --repo ."
+reason = "Use bcode search instead of direct rg on files."
+
+[[tests]]
+name = "btest module cap allows 2 modules"
+cmd = "btest run --module a --module=b"
+expect = "allow"
+
+[[tests]]
+name = "btest module cap denies 21 modules"
+cmd = "btest run --module m1 --module=m2 --module m3 --module=m4 --module m5 --module=m6 --module m7 --module=m8 --module m9 --module=m10 --module m11 --module=m12 --module m13 --module=m14 --module m15 --module=m16 --module m17 --module=m18 --module m19 --module=m20 --module m21"
+expect = "deny"
+expect_rule = "btest-module-cap"
+
+[[tests]]
+name = "piped rg without file operands allowed"
+cmd = "git status | rg main"
+expect = "allow"
+
+[[tests]]
+name = "direct rg with file operand denied"
+cmd = "rg main src/"
+expect = "deny"
+expect_rule = "direct-rg-files"
+
+[[tests]]
+name = "publish-gates denies Bash git push without .guard-ready"
+tool = "Bash"
+cmd = "git push origin feature"
+expect = "deny"
+expect_rule = "publish-gates"
+
 

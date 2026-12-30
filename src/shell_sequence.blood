@@ -76,9 +76,15 @@ fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
         let raw = s[begin..i].clone()
         docs.push(HereDoc { delimiter: target.clone(), strip: op == "<<-", quoted: raw != target, shell: false })
     } else {
+        let non_null = target != "/dev/null"
         if sign == '>' || op == "<>" { c.writes.push(target.clone()) }
         if (sign == '>' && (fd == "" || fd == "1" || fd == "&")) || (op == "<>" && fd == "1") {
             c.stdout_redirected_to_file = true
+            if non_null { c.stdout_redirected_to_non_null = true }
+        }
+        if sign == '>' && (fd == "2" || fd == "&") {
+            c.stderr_redirected_to_file = true
+            if non_null { c.stderr_redirected_to_non_null = true }
         }
         c.redirects.push(target.clone())
         if op == "<<<" { body = target.clone() }
@@ -276,6 +282,7 @@ fn sequence_piped(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, init
             if op == peek(s,i) || (op == '|' && peek(s,i) == '&') { i += 1 }
             c.operator = s[start..i].clone()
         } else if op == 10 { c.operator = "\n" }
+        if c.operator == "|" || c.operator == "|&" { c.stdout_to_pipe = true }
         if c.argv.is_empty() {
             for w in c.assignments {
                 let eq = w.find("=") ?? { fail Invalid {} }

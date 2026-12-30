@@ -185,19 +185,19 @@ fn always_policy_cases(base: str) -> bool needs { std.sys.Fs, std.sys.Process } 
     let allow_scoped = cli_fixture(d_args,provider_event("claude",scratch,"scoped-tool",false),scratch)?
     if !successful(allow_scoped) || allow_scoped.stdout != "{}\n" { return false }
     let deny_always = cli_fixture(d_args,provider_event("claude",scratch,"always-tool",false),scratch)?
-    if !successful(deny_always) || deny_always.stdout != expected_wire("claude","always-block","Blocked by always-on policy.") { return false }
+    if !successful(deny_always) || !matches_wire(deny_always.stdout,"claude",WireExpect { code: "always-block", reason: "Blocked by always-on policy." }) { return false }
 
     // 2. dispatch in status: off repo skips --policy-dir, enforces --always-policy-dir.
     let allow_off = cli_fixture(d_args,provider_event("claude",repo_off,"scoped-tool",false),repo_off)?
     if !successful(allow_off) || allow_off.stdout != "{}\n" { return false }
     let deny_off = cli_fixture(d_args,provider_event("claude",repo_off,"always-tool",false),repo_off)?
-    if !successful(deny_off) || deny_off.stdout != expected_wire("claude","always-block","Blocked by always-on policy.") { return false }
+    if !successful(deny_off) || !matches_wire(deny_off.stdout,"claude",WireExpect { code: "always-block", reason: "Blocked by always-on policy." }) { return false }
 
     // 3. dispatch in status: on repo enforces BOTH --policy-dir and --always-policy-dir.
     let deny_on_scoped = cli_fixture(d_args,provider_event("claude",repo_on,"scoped-tool",false),repo_on)?
-    if !successful(deny_on_scoped) || deny_on_scoped.stdout != expected_wire("claude","scoped-block","Blocked by scoped policy.") { return false }
+    if !successful(deny_on_scoped) || !matches_wire(deny_on_scoped.stdout,"claude",WireExpect { code: "scoped-block", reason: "Blocked by scoped policy." }) { return false }
     let deny_on_always = cli_fixture(d_args,provider_event("claude",repo_on,"always-tool",false),repo_on)?
-    if !successful(deny_on_always) || deny_on_always.stdout != expected_wire("claude","always-block","Blocked by always-on policy.") { return false }
+    if !successful(deny_on_always) || !matches_wire(deny_on_always.stdout,"claude",WireExpect { code: "always-block", reason: "Blocked by always-on policy." }) { return false }
 
     // 4. hook (Claude and Codex) with status: off skips --policy-dir, enforces --always-policy-dir.
     for provider in ["claude","codex"] {
@@ -206,7 +206,7 @@ fn always_policy_cases(base: str) -> bool needs { std.sys.Fs, std.sys.Process } 
         let h_allow = cli_fixture(h_args,provider_event(provider,repo_off,"scoped-tool",false),repo_off)?
         if !successful(h_allow) || h_allow.stdout != "{}\n" { return false }
         let h_deny = cli_fixture(h_args,provider_event(provider,repo_off,"always-tool",false),repo_off)?
-        if !successful(h_deny) || h_deny.stdout != expected_wire(provider,"always-block","Blocked by always-on policy.") { return false }
+        if !successful(h_deny) || !matches_wire(h_deny.stdout,provider,WireExpect { code: "always-block", reason: "Blocked by always-on policy." }) { return false }
     }
 
     // 5. Invalid --always-policy-dir fails closed even when scope is off / unregistered.

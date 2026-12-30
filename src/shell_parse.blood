@@ -14,7 +14,11 @@ pub struct Command {
     operator: str = "",
     dynamic: bool = false,
     stdin_from_pipe: bool = false,
+    stdout_to_pipe: bool = false,
     stdout_redirected_to_file: bool = false,
+    stdout_redirected_to_non_null: bool = false,
+    stderr_redirected_to_file: bool = false,
+    stderr_redirected_to_non_null: bool = false,
 }
 
 fn peek(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
