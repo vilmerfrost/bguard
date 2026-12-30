@@ -48,6 +48,7 @@ fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
     mut out: Vec<Command>, mut vars: ShellVars, mut docs: Vec<HereDoc>, mut body: str) fails { Invalid } {
     let prefix = i
     let sign = s.byte(start)
+    let fd = s[prefix..start]
     i = start + 1
     if peek(s,i) == '&' {
         i += 1
@@ -56,6 +57,7 @@ fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
         else { while digit(peek(s,i)) < 10 { i += 1 } }
         if i > j && (i == s.len() || peek(s,i) == stop || separator(peek(s,i))) {
             c.redirect_ops.push(s[prefix..i].clone())
+            if sign == '<' && (fd == "" || fd == "0") { c.stdin_from_pipe = false }
             return
         }
         i = j
@@ -65,6 +67,7 @@ fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
     } else if (sign == '>' && peek(s,i) == '|') || (sign == '<' && peek(s,i) == '>') { i += 1 }
     let op = s[start..i].clone()
     c.redirect_ops.push(s[prefix..i].clone())
+    if sign == '<' && (fd == "" || fd == "0") { c.stdin_from_pipe = false }
     spaces(s,mut i)
     let begin = i
     let doc = op == "<<" || op == "<<-"
@@ -74,6 +77,9 @@ fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
         docs.push(HereDoc { delimiter: target.clone(), strip: op == "<<-", quoted: raw != target, shell: false })
     } else {
         if sign == '>' || op == "<>" { c.writes.push(target.clone()) }
+        if (sign == '>' && (fd == "" || fd == "1" || fd == "&")) || (op == "<>" && fd == "1") {
+            c.stdout_redirected_to_file = true
+        }
         c.redirects.push(target.clone())
         if op == "<<<" { body = target.clone() }
     }
@@ -181,12 +187,16 @@ fn named_block(s: str, mut i: u64) -> bool {
 }
 
 fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: Vec<Command>, mut vars: ShellVars) -> str fails { Invalid } {
+    sequence_piped(s,mut i,stop,depth,inherited,false,mut out,mut vars)?
+}
+
+fn sequence_piped(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, initial_piped: bool, mut out: Vec<Command>, mut vars: ShellVars) -> str fails { Invalid } {
     if depth > 64 { fail Invalid {} }
     let directory = inherited.clone()
     let docs = Vec.new<HereDoc>()
     let cases: u64 = 0
     let arithmetic = stop == 41 && i >= 2 && s.byte(i - 2) == '(' && s.byte(i - 1) == '('
-    let piped = false
+    let piped = initial_piped
     let pipe_docs: u64 = 0
     loop {
         spaces(s,mut i)
@@ -208,19 +218,28 @@ fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: V
             }
             continue
         }
-        if b == ';' || b == '|' || b == ')' || (b == '&' && peek(s,i + 1) != '>') { i += 1; continue }
+        if b == '|' {
+            if peek(s,i + 1) == '|' { i += 2; piped = false }
+            else if peek(s,i + 1) == '&' { i += 2; piped = true }
+            else { i += 1; piped = true }
+            continue
+        }
+        if b == ';' || b == ')' || (b == '&' && peek(s,i + 1) != '>') { i += 1; piped = false; continue }
         if b == '(' {
             i += 1
-            nested(s,mut i,41,depth + 1,directory,mut out,mut vars)?
+            nested_piped(s,mut i,41,depth + 1,directory,piped,mut out,mut vars)?
+            piped = false
             continue
         }
         if keyword(s,i,"for") {
             directory = loop_body(s,mut i,depth,directory,mut out,mut vars)?
+            piped = false
             continue
         }
         if keyword(s,i,"do") {
             i += 2
             directory = sequence(s,mut i,1,depth + 1,directory,mut out,mut vars)?
+            piped = false
             continue
         }
         if keyword(s,i,"case") { cases += 1 }
@@ -229,7 +248,7 @@ fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: V
             if keyword(s,i,key) { i += key.len(); break true }
         } else { false }
         if control || named_block(s,mut i) { continue }
-        let c = Command { depth, directory: directory.clone() }
+        let c = Command { depth, directory: directory.clone(), stdin_from_pipe: piped }
         let body = ""
         let first_doc = docs.len()
         while i < s.len() && peek(s,i) != stop {

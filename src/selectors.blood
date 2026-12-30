@@ -57,28 +57,73 @@ fn command_named(r: Rule, name: str) -> bool {
     r.match_cmds.contains(name) || (r.action != "allow" && r.match_cmds.contains(lower_ascii(name)))
 }
 
+fn short_flag(flag: str) -> bool {
+    flag.starts_with("-") && !flag.starts_with("--") && flag.len() == 2
+}
+
+// Match when any listed flag receives a value outside allowed. Covers separate
+// (`--jobs 7`, `-j 7`), equals (`--jobs=7`, `-j=7`), and attached short
+// (`-j7`, `-jauto`) forms. Stops scanning options at `--`.
+fn flag_disallowed(names: Vec<str>, allowed: Vec<str>, argv: Vec<str>, first: u64) -> bool {
+    let i = first
+    while i < argv.len() {
+        let w = argv[i]
+        i += 1
+        if w == "--" { break }
+        if !w.starts_with("-") || w == "-" { continue }
+        for flag in names {
+            if w == flag {
+                if i >= argv.len() { return true }
+                let val = argv[i]
+                i += 1
+                if !allowed.contains(val) { return true }
+                break
+            }
+            if w.starts_with(flag) {
+                if w.len() > flag.len() && w.byte(flag.len()) == '=' {
+                    if !allowed.contains(w[flag.len() + 1..].clone()) { return true }
+                    break
+                }
+                if short_flag(flag) && w.len() > 2 {
+                    if !allowed.contains(w[2..].clone()) { return true }
+                    break
+                }
+            }
+        }
+    }
+    false
+}
+
 fn rich_matches(r: Rule, e: ToolEvent, base: str, c: Command, targets: Vec<Target>, home: str) -> bool needs { std.sys.Fs } {
     if !r.match_raw_contains.is_empty() {
         let hit = for part in r.match_raw_contains { if e.command.contains(part) { break true } } else { false }
         if !hit { return false }
     }
     if !r.match_raw_globs.is_empty() && !any_text(r.match_raw_globs,e.command) { return false }
+    if r.stdin_from_pipe is .Some(want) {
+        if e.command == "" || c.stdin_from_pipe != want { return false }
+    }
+    if r.stdout_redirected_to_file is .Some(want) {
+        if e.command == "" || c.stdout_redirected_to_file != want { return false }
+    }
     if r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() &&
         r.match_args_globs.is_empty() && r.unless_args_any.is_empty() && r.unless_exec_globs.is_empty() &&
-        r.match_write_targets.is_empty() { return true }
+        r.match_write_targets.is_empty() && r.flag_names.is_empty() { return true }
     if !r.match_write_targets.is_empty() && !writes_to(r.match_write_targets,base,targets,home) { return false }
     let at = command_index(c.argv)
     if at >= c.argv.len() {
-        return r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() && r.match_args_globs.is_empty()
+        return r.match_cmds.is_empty() && r.match_cmd_globs.is_empty() && r.match_args_any.is_empty() &&
+            r.match_args_globs.is_empty() && r.flag_names.is_empty()
     }
     let program = c.argv[at]
     let launcher = at > 0 && !r.match_cmds.is_empty() && command_named(r,base_name(c.argv[0]))
     if !launcher && !r.match_cmds.is_empty() && !command_named(r,program_name(c.argv,at)) { return false }
     if !script_selector(r,base,c,program) { return false }
+    let first = if launcher { 1 } else { at + 1 }
+    if !r.flag_names.is_empty() && !flag_disallowed(r.flag_names,r.flag_allowed_values,c.argv,first) { return false }
     let exact = r.match_args_any.is_empty()
     let pattern = r.match_args_globs.is_empty()
     if exact && pattern && r.unless_args_any.is_empty() { return true }
-    let first = if launcher { 1 } else { at + 1 }
     for i in first..c.argv.len() {
         let w = c.argv[i]
         if arg_value(r.unless_args_any,w) { return false }

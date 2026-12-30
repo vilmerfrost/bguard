@@ -13,6 +13,8 @@ pub struct Command {
     directory: str = "",
     operator: str = "",
     dynamic: bool = false,
+    stdin_from_pipe: bool = false,
+    stdout_redirected_to_file: bool = false,
 }
 
 fn peek(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
@@ -121,8 +123,13 @@ fn process_sub(s: str, i: u64) -> bool {
 // Nested shells share the work budget but leave the caller's bindings alone.
 fn nested(s: str, mut i: u64, stop: u8, depth: u64, directory: str,
     mut out: Vec<Command>, mut vars: ShellVars) fails { Invalid } {
+    nested_piped(s,mut i,stop,depth,directory,false,mut out,mut vars)?
+}
+
+fn nested_piped(s: str, mut i: u64, stop: u8, depth: u64, directory: str,
+    initial_piped: bool, mut out: Vec<Command>, mut vars: ShellVars) fails { Invalid } {
     let local = vars.clone()
-    let _ = sequence(s,mut i,stop,depth,directory,mut out,mut local)?
+    let _ = sequence_piped(s,mut i,stop,depth,directory,initial_piped,mut out,mut local)?
     vars.remaining = local.remaining
     vars.protected_heredoc = local.protected_heredoc
 }

@@ -1,0 +1,287 @@
+namespace bguard
+
+fn typed_flag_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = policy_text(r#"[[rules]]
+id = "btest-jobs-cap"
+action = "deny"
+match_cmds = ["btest"]
+flag_names = ["--jobs", "-j"]
+flag_allowed_values = ["auto", "1", "2"]
+reason = "Limit btest concurrency to auto, 1, or 2."
+[[rules]]
+id = "tool-mode"
+action = "defer"
+match_cmds = ["runner"]
+match_args_any = ["run"]
+flag_names = ["--mode", "-m"]
+flag_allowed_values = ["fast", "safe"]"#) ?? { return false }
+    if !picks(p,"btest-jobs-cap",[
+        "btest run --engine auto --jobs 7",
+        "btest run --engine auto --jobs=7",
+        "btest run --engine auto -j 7",
+        "btest run --engine auto -j7",
+        "btest run --engine auto -j=7",
+        "btest run --jobs=2 --jobs 7",
+        "btest run -j1 -j8",
+        "btest run --jobs",
+        "btest run --jobs=",
+        "btest run -j",
+        "btest run --jobs --engine auto",
+        "env FOO=1 btest run --engine auto --jobs 7",
+        "bcomp run -- btest run --engine auto -j7",
+        "npx btest run --jobs=7",
+        "bash -c 'btest run --engine auto --jobs 7'",
+        "btest run --jobs 2 && btest run --engine auto --jobs 7",
+    ]) { return false }
+    if !picks(p,"default",[
+        "btest run --engine auto --jobs 2",
+        "btest run --jobs auto",
+        "btest run --engine auto --jobs=2",
+        "btest run --jobs=auto",
+        "btest run --engine auto -j 2",
+        "btest run --engine auto -j2",
+        "btest run -jauto",
+        "btest run -j=1",
+        "btest run --engine auto",
+        "btest run --jobs-extra 7",
+        "btest run -- --jobs 7",
+        "btest run --jobs 1 --jobs=2 -jauto",
+        "other run --jobs 7",
+        "runner check --mode slow",
+        "runner run --mode fast",
+        "runner run -msafe",
+    ]) { return false }
+    if !picks(p,"tool-mode",["runner run --mode slow","runner run --mode=slow","runner run -mslow"]) { return false }
+    if evaluate(ToolEvent { tool_name: "Read", file_path: "README.md" },p).action != "allow" { return false }
+    for bad in [
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['--jobs']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_allowed_values=['1']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['jobs']\nflag_allowed_values=['1']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['-']\nflag_allowed_values=['1']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['--']\nflag_allowed_values=['1']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['--jobs=1']\nflag_allowed_values=['1']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=[]\nflag_allowed_values=['1']",
+        "[[rules]]\nid='a'\naction='deny'\nflag_names=['--jobs']\nflag_allowed_values=[]",
+    ] {
+        if (try policy_text(bad)).is_ok() { return false }
+    }
+    true
+}
+
+fn pipe_redirect_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = policy_text(r#"[[rules]]
+id = "no-direct-grep"
+action = "deny"
+match_cmds = ["grep"]
+stdin_from_pipe = false
+reason = "Use bcode search for direct file grep; piped grep is allowed."
+[[rules]]
+id = "no-piped-shell"
+action = "deny"
+match_cmds = ["sh", "bash"]
+stdin_from_pipe = true
+reason = "Do not pipe output directly into a shell."
+[[rules]]
+id = "no-cat-to-file"
+action = "deny"
+match_cmds = ["cat"]
+stdout_redirected_to_file = true
+reason = "Use native Write/Edit or bedit MCP instead of redirecting cat to a file."
+[[rules]]
+id = "dump-needs-file"
+action = "defer"
+match_cmds = ["dump-tool"]
+stdout_redirected_to_file = false"#) ?? { return false }
+    if !picks(p,"no-direct-grep",[
+        "grep README.md file.txt",
+        "git status && grep README.md file.txt",
+        "git status || grep README.md file.txt",
+        "git status; grep README.md file.txt",
+        "git status | grep README.md < file.txt",
+        "git status | grep README.md 0< file.txt",
+        "sh -c 'grep README.md file.txt'",
+        "(git status) || grep README.md file.txt",
+    ]) { return false }
+    if !picks(p,"default",[
+        "git status | grep README.md",
+        "git status |& grep README.md",
+        "git status | grep README.md | sort",
+        "git status | grep README.md 2>/dev/null",
+        "git status | env LC_ALL=C grep README.md",
+        "git status | timeout 5 grep README.md",
+        "git status | bcomp run -- grep README.md",
+        "(git status) | grep README.md",
+        "{ git status; } | grep README.md",
+        r#"for f in a b; do echo $f; done | grep a"#,
+        "git status | (grep README.md)",
+        "git status |\ngrep README.md",
+        "cat README.md",
+        "cat README.md | head",
+        "cat README.md 2> err.log",
+        "cat README.md 2>> err.log",
+        "cat README.md 1>&2",
+        "cat README.md >&2",
+        "cat README.md 2>&1",
+        "cat README.md <> input.txt",
+        "dump-tool > out.txt",
+        "dump-tool 1> out.txt",
+        "dump-tool &> out.txt",
+    ]) { return false }
+    if !picks(p,"no-piped-shell",[
+        "echo hi | sh",
+        "echo hi |& bash",
+        "echo hi | (sh)",
+    ]) { return false }
+    if !picks(p,"no-cat-to-file",[
+        "cat README.md > copy.md",
+        "cat README.md >> copy.md",
+        "cat README.md >| copy.md",
+        "cat README.md 1> copy.md",
+        "cat README.md 1>> copy.md",
+        "cat README.md &> copy.md",
+        "cat README.md &>> copy.md",
+        "cat README.md >& copy.md",
+        "cat README.md 1<> copy.md",
+        "> copy.md cat README.md",
+        "git status | cat > copy.md",
+    ]) { return false }
+    if !picks(p,"dump-needs-file",[
+        "dump-tool",
+        "dump-tool | head",
+        "dump-tool 2> err.log",
+        "dump-tool >&2",
+    ]) { return false }
+    // File-only events never trigger shell stream predicates.
+    if evaluate(ToolEvent { tool_name: "Read", file_path: "README.md" },p).action != "allow" { return false }
+    for bad in [
+        "[[rules]]\nid='a'\naction='deny'\nstdin_from_pipe='false'",
+        "[[rules]]\nid='a'\naction='deny'\nstdout_redirected_to_file=1",
+    ] {
+        if (try policy_text(bad)).is_ok() { return false }
+    }
+    true
+}
+
+fn always_policy_cases(base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let repo_off = scope_fixture(base,"offrepo")?
+    let repo_on = scope_fixture(base,"onrepo")?
+    let scratch = "$base/scratch"
+    let state = "$base/state"
+    let scoped_dir = "$base/scoped"
+    let always_dir = "$base/always"
+    let broken_dir = "$base/broken"
+    std.sys.Fs.make_dir_all(scratch)?
+    std.sys.Fs.make_dir_all(scoped_dir)?
+    std.sys.Fs.make_dir_all(always_dir)?
+    std.sys.Fs.make_dir_all(broken_dir)?
+    std.sys.write_text("$state/onrepo/profile.md","---\nstatus: on\n---\n")?
+    std.sys.write_text("$scoped_dir/01-scoped.toml","[[rules]]\nid = \"scoped-block\"\naction = \"deny\"\nmatch_cmds = [\"scoped-tool\"]\nreason = \"Blocked by scoped policy.\"\n")?
+    std.sys.write_text("$always_dir/01-always.toml","[[rules]]\nid = \"always-block\"\naction = \"deny\"\nmatch_cmds = [\"always-tool\"]\nreason = \"Blocked by always-on policy.\"\n")?
+    std.sys.write_text("$broken_dir/01-bad.toml","[[rules]\naction =\n")?
+
+    // 1. dispatch with --off-when-unregistered in scratch skips --policy-dir, enforces --always-policy-dir.
+    let d_args: Vec<str> = ["dispatch","--provider","claude","--repo-state-dir",state.clone(),
+        "--off-when-unregistered","--policy-dir",scoped_dir.clone(),"--always-policy-dir",always_dir.clone()]
+    let allow_scoped = cli_fixture(d_args,provider_event("claude",scratch,"scoped-tool",false),scratch)?
+    if !successful(allow_scoped) || allow_scoped.stdout != "{}\n" { return false }
+    let deny_always = cli_fixture(d_args,provider_event("claude",scratch,"always-tool",false),scratch)?
+    if !successful(deny_always) || deny_always.stdout != expected_wire("claude","always-block","Blocked by always-on policy.") { return false }
+
+    // 2. dispatch in status: off repo skips --policy-dir, enforces --always-policy-dir.
+    let allow_off = cli_fixture(d_args,provider_event("claude",repo_off,"scoped-tool",false),repo_off)?
+    if !successful(allow_off) || allow_off.stdout != "{}\n" { return false }
+    let deny_off = cli_fixture(d_args,provider_event("claude",repo_off,"always-tool",false),repo_off)?
+    if !successful(deny_off) || deny_off.stdout != expected_wire("claude","always-block","Blocked by always-on policy.") { return false }
+
+    // 3. dispatch in status: on repo enforces BOTH --policy-dir and --always-policy-dir.
+    let deny_on_scoped = cli_fixture(d_args,provider_event("claude",repo_on,"scoped-tool",false),repo_on)?
+    if !successful(deny_on_scoped) || deny_on_scoped.stdout != expected_wire("claude","scoped-block","Blocked by scoped policy.") { return false }
+    let deny_on_always = cli_fixture(d_args,provider_event("claude",repo_on,"always-tool",false),repo_on)?
+    if !successful(deny_on_always) || deny_on_always.stdout != expected_wire("claude","always-block","Blocked by always-on policy.") { return false }
+
+    // 4. hook (Claude and Codex) with status: off skips --policy-dir, enforces --always-policy-dir.
+    for provider in ["claude","codex"] {
+        let h_args: Vec<str> = ["hook","--provider",provider.clone(),"--repo-state-dir",state.clone(),
+            "--policy-dir",scoped_dir.clone(),"--always-policy-dir",always_dir.clone()]
+        let h_allow = cli_fixture(h_args,provider_event(provider,repo_off,"scoped-tool",false),repo_off)?
+        if !successful(h_allow) || h_allow.stdout != "{}\n" { return false }
+        let h_deny = cli_fixture(h_args,provider_event(provider,repo_off,"always-tool",false),repo_off)?
+        if !successful(h_deny) || h_deny.stdout != expected_wire(provider,"always-block","Blocked by always-on policy.") { return false }
+    }
+
+    // 5. Invalid --always-policy-dir fails closed even when scope is off / unregistered.
+    let bad_args: Vec<str> = ["dispatch","--provider","claude","--repo-state-dir",state.clone(),
+        "--off-when-unregistered","--policy-dir",scoped_dir.clone(),"--always-policy-dir",broken_dir.clone()]
+    let fail_closed = cli_fixture(bad_args,provider_event("claude",scratch,"git status",false),scratch)?
+    if !successful(fail_closed) || !fail_closed.stdout.contains("\"permissionDecision\":\"deny\"") || !fail_closed.stdout.contains("policy") { return false }
+
+    // 6. explain reports both policy_loaded=true and scope_off=true when always-policy-dir runs under off scope.
+    let ex_args: Vec<str> = ["explain","--cwd",scratch.clone(),"--cmd","always-tool",
+        "--repo-state-dir",state.clone(),"--off-when-unregistered",
+        "--policy-dir",scoped_dir.clone(),"--always-policy-dir",always_dir.clone(),"--json"]
+    let ex = cli_fixture(ex_args,"",scratch)?
+    if ex.status != (std.sys.Exit.Code { code: 2 }) || !ex.stdout.contains("\"policy_loaded\":true") ||
+        !ex.stdout.contains("\"scope_off\":true") || !ex.stdout.contains("\"scope\":\"scope_unregistered\"") ||
+        !ex.stdout.contains("\"rule\":\"always-block\"") { return false }
+    let ex_txt = cli_fixture(["explain","--cwd",repo_off.clone(),"--cmd","scoped-tool",
+        "--repo-state-dir",state.clone(),"--policy-dir",scoped_dir.clone(),
+        "--always-policy-dir",always_dir.clone()],"",repo_off)?
+    successful(ex_txt) && ex_txt.stdout.contains("scope: scope_off") && ex_txt.stdout.contains("policy: always-on only (1 rules, 0 escalations; scoped policy skipped)")
+}
+
+test "typed flag-value matching prevents cross-flag leaks across all flag forms" {
+    provide { std.sys.Host } { assert typed_flag_cases() }
+}
+
+test "stdin_from_pipe and stdout_redirected_to_file distinguish piped and redirected commands" {
+    provide { std.sys.Host } { assert pipe_redirect_cases() }
+}
+
+test "always-policy-dir CLI parsing, repeatability and scoped enforcement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("always-dir")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let base = tmp.path()
+        let repo_off = scope_fixture(base,"demo")?
+        let state = "$base/state"
+        let scoped = "$base/scoped"
+        let always1 = "$base/always1"
+        let always2 = "$base/always2"
+        std.sys.Fs.make_dir_all(scoped)?
+        std.sys.Fs.make_dir_all(always1)?
+        std.sys.Fs.make_dir_all(always2)?
+        std.sys.write_text("$scoped/bad.toml","[[rules]\n")?
+        std.sys.write_text("$always1/a.toml","[[rules]]\nid='a1'\naction='deny'\nmatch_cmds=['cmd1']\n")?
+        std.sys.write_text("$always2/b.toml","[[rules]]\nid='a2'\naction='deny'\nmatch_cmds=['cmd2']\n")?
+
+        let o = options(["dispatch","--provider","claude","--repo-state-dir",state.clone(),
+            "--policy-dir",scoped.clone(),"--always-policy-dir",always1.clone(),
+            "--always-policy-dir",always2.clone()])?
+        assert o.always_policy_dirs.len() == 2
+        // Broken --policy-dir is skipped when status: off, while both --always-policy-dir dirs load.
+        let p = scoped_policy(o,repo_off)?
+        assert p.off && p.loaded && p.rules.len() == 2
+        assert evaluate(ToolEvent { command: "cmd1" },p).rule == "a1"
+        assert evaluate(ToolEvent { command: "cmd2" },p).rule == "a2"
+
+        // Duplicate IDs across --always-policy-dir and --policy-dir fail closed when active.
+        std.sys.write_text("$state/demo/profile.md","---\nstatus: on\n---\n")?
+        std.sys.write_text("$scoped/bad.toml","[[rules]]\nid='a1'\naction='allow'\n")?
+        assert (try scoped_policy(o,repo_off)).is_err()
+
+        // Valid modes accept --always-policy-dir; unsupported modes reject it with clear usage.
+        assert options(["test-policy","--always-policy-dir",always1.clone()])?.always_policy_dirs.len() == 1
+        assert options(["hook","--provider","codex","--always-policy-dir",always1.clone()])?.always_policy_dirs.len() == 1
+        for bad in [
+            "check --always-policy-dir dir",
+            "replay --log events --always-policy-dir dir",
+            "diff-policy old new --log events --always-policy-dir dir",
+            "dispatch --provider claude --always-policy-dir",
+            "hook --provider claude --always-policy-dir --policy x",
+        ] {
+            assert (try options(bad.split(" "))).is_err()
+        }
+        assert usage_reason(["check","--always-policy-dir","dir"]) == "unknown flag --always-policy-dir for bguard check"
+        assert usage_reason(["dispatch","--provider","claude","--always-policy-dir"]) == "missing value for --always-policy-dir"
+    }
+}

@@ -39,7 +39,7 @@ test "auto detects native hook discriminators" {
 test "explicit policy schema and inline cases" {
     provide { std.sys.Host } {
         let p = load_policy("example.toml")?
-        assert p.cases.len() == 32
+        assert p.cases.len() == 42
         for extra in ["command='ls'","expected='deny'","unknown='bad'"] {
             assert (try policy_text("[[tests]]\ncmd='pwd'\nexpect='allow'\n$extra")).is_err()
         }

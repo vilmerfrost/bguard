@@ -194,6 +194,7 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     let diff = diff_cases(physical_root) ?? false
     let codex = codex_cases(physical_root) ?? false
     let inspection = inspection_cases(std.path.join(dir.path(),"inspection")) ?? false
+    let always_dirs = always_policy_cases(std.path.join(physical_root,"always-policy")) ?? false
     std.r#test.TempDir.close(move dir)?
     let fs = checks ?? (false,false,false)
     let names: Vec<str> = ["188 deny vectors","quotes","compound commands","duplicate keys","size and syntax","invalid policy",
@@ -274,6 +275,12 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     results.push(diff)
     names.push("Codex PreToolUse hook decisions and receipts")
     results.push(codex)
+    names.push("typed flag-value matching across separate, equals and attached forms")
+    results.push(typed_flag_cases())
+    names.push("stdin_from_pipe and stdout_redirected_to_file stream predicates")
+    results.push(pipe_redirect_cases())
+    names.push("always-policy-dir enforcement under off and unregistered scope")
+    results.push(always_dirs)
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

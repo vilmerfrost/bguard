@@ -103,6 +103,21 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
             r.unless_exec_globs = strings(entry.value)?
         } else if k == "match_write_targets" {
             r.match_write_targets = strings(entry.value)?
+        } else if k == "flag_names" {
+            r.flag_names = strings(entry.value)?
+            for f in r.flag_names {
+                if !f.starts_with("-") || f == "-" || f == "--" || f.contains("=") {
+                    fail Invalid { reason: "flag_names must contain flag names like -j or --jobs" }
+                }
+            }
+        } else if k == "flag_allowed_values" {
+            r.flag_allowed_values = strings(entry.value)?
+        } else if k == "stdin_from_pipe" {
+            let .Bool { v } = entry.value else { fail Invalid {} }
+            r.stdin_from_pipe = .Some(v)
+        } else if k == "stdout_redirected_to_file" {
+            let .Bool { v } = entry.value else { fail Invalid {} }
+            r.stdout_redirected_to_file = .Some(v)
         } else if k == "require_exec_outside_cwd" {
             let .Bool { v } = entry.value else { fail Invalid {} }
             r.require_exec_outside_cwd = v
@@ -134,6 +149,9 @@ fn rule(value: toml.Value) -> Rule fails { Invalid } {
         }
     }
     if r.id == "" || !one(r.action, ["allow","deny","defer"]) { fail Invalid { reason: "rule needs an id and a valid action" } }
+    if r.flag_names.is_empty() != r.flag_allowed_values.is_empty() {
+        fail Invalid { reason: "flag_names and flag_allowed_values must be used together" }
+    }
     validate_exemption(r)?
     if r.action != "allow" && r.deny_code == "" { r.deny_code = r.id.clone() }
     r

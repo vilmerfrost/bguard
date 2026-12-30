@@ -219,8 +219,14 @@ fn scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env
     p
 }
 
+fn combined_dirs(always: Vec<str>, scoped: Vec<str>) -> Vec<str> {
+    let dirs = always.clone()
+    for d in scoped { dirs.push(d.clone()) }
+    dirs
+}
+
 fn load_scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sys.Env } fails { Invalid } {
-    if o.state == "" { return load_policies(o.policy,o.policy_dirs)? }
+    if o.state == "" { return load_policies(o.policy,combined_dirs(o.always_policy_dirs,o.policy_dirs))? }
     let here = repo_scope(o.state,cwd)
     let status = here.status
     let project = RepoScope {}
@@ -232,9 +238,15 @@ fn load_scoped_policy(o: Options, cwd: str) -> Policy needs { std.sys.Fs, std.sy
     }
     if force_policy(o) { status = Scope.On }
     if status is .Off || (o.off_when_unregistered && status is .Unregistered) {
-        return Policy { off: true, scope: scope_name(status) }
+        if o.always_policy_dirs.is_empty() {
+            return Policy { off: true, scope: scope_name(status) }
+        }
+        let policy = load_policies("",o.always_policy_dirs)?
+        policy.off = true
+        policy.scope = scope_name(status)
+        return policy
     }
-    let dirs = o.policy_dirs.clone()
+    let dirs = combined_dirs(o.always_policy_dirs,o.policy_dirs)
     // Preserve legacy basename lookup unless the caller opted into registration checks.
     if !o.off_when_unregistered || !(here.status is .Unregistered) {
         local_policy(mut dirs,o.state,here.root)?

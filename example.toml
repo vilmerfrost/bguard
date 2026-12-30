@@ -248,3 +248,83 @@ expect_rule = "secret"
 [[tests]]
 cmd = "bcomp run -- git status"
 expect = "allow"
+
+# Typed flag-value matching avoids cross-flag leaks from unless_args_any.
+[[rules]]
+id = "btest-jobs-cap"
+action = "deny"
+match_cmds = ["btest"]
+flag_names = ["--jobs", "-j"]
+flag_allowed_values = ["auto", "1", "2"]
+reason = "Limit btest concurrency to auto, 1, or 2."
+
+# Stream predicates distinguish piped input and stdout file redirects.
+[[rules]]
+id = "prefer-bcode-search"
+action = "deny"
+match_cmds = ["grep"]
+stdin_from_pipe = false
+reason = "Use bcode search for direct file grep; piped grep is allowed."
+
+[[rules]]
+id = "no-cat-file-redirect"
+action = "deny"
+match_cmds = ["cat"]
+stdout_redirected_to_file = true
+reason = "Use native Write/Edit or bedit MCP instead of redirecting cat to a file."
+
+[[tests]]
+name = "btest disallowed jobs value despite unrelated auto flag"
+cmd = "btest run --engine auto --jobs 7"
+expect = "deny"
+expect_rule = "btest-jobs-cap"
+
+[[tests]]
+name = "btest allowed numeric jobs value"
+cmd = "btest run --engine auto --jobs 2"
+expect = "allow"
+
+[[tests]]
+name = "btest allowed auto jobs value"
+cmd = "btest run --jobs auto"
+expect = "allow"
+
+[[tests]]
+name = "btest disallowed equals and attached jobs forms"
+cmd = "btest run --jobs=7"
+expect = "deny"
+expect_rule = "btest-jobs-cap"
+
+[[tests]]
+name = "btest disallowed attached short jobs form"
+cmd = "btest run -j7"
+expect = "deny"
+expect_rule = "btest-jobs-cap"
+
+[[tests]]
+name = "btest allowed attached short jobs form"
+cmd = "btest run -j2"
+expect = "allow"
+
+[[tests]]
+name = "piped grep allowed"
+cmd = "git status | grep README.md"
+expect = "allow"
+
+[[tests]]
+name = "direct file grep denied"
+cmd = "grep README.md file.txt"
+expect = "deny"
+expect_rule = "prefer-bcode-search"
+
+[[tests]]
+name = "cat stdout file redirect denied"
+cmd = "cat README.md > copy.md"
+expect = "deny"
+expect_rule = "no-cat-file-redirect"
+
+[[tests]]
+name = "cat stderr redirect allowed"
+cmd = "cat README.md 2>/dev/null"
+expect = "allow"
+

@@ -10,7 +10,7 @@ struct Options {
     inspection: Inspection = Inspection {},
     state: str = "", off_when_unregistered: bool = false, project_env: str = "", ignore_off: Vec<str> = [],
     new_policy: str = "",
-    mode: str, provider: str = "auto", policy: str = "", policy_dirs: Vec<str> = [], cmd: str = "", file: str = "",
+    mode: str, provider: str = "auto", policy: str = "", policy_dirs: Vec<str> = [], always_policy_dirs: Vec<str> = [], cmd: str = "", file: str = "",
     cwd: str = ".", tool: str = "", escalate_cmd: str = "", escalate_args: Vec<str> = [],
     audit_log: str = "", audit: str = "", log: str = "", json: bool = false, stream: bool = false,
 }
@@ -51,7 +51,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
             i += 2
             continue
         }
-        if !one(k,["--policy-dir","--ignore-off-if-env"]) && !seen.insert(k.clone()) { fail Invalid {} }
+        if !one(k,["--policy-dir","--always-policy-dir","--ignore-off-if-env"]) && !seen.insert(k.clone()) { fail Invalid {} }
         i += 1
         if k == "--json" && o.mode != "dispatch" { o.json = true; continue }
         if k == "--off-when-unregistered" && one(o.mode,["dispatch","explain"]) {
@@ -77,6 +77,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
             } else { fail Invalid {} }
         }
         else if k == "--policy-dir" && o.mode != "diff-policy" { o.policy_dirs.push(v.clone()) }
+        else if k == "--always-policy-dir" && one(o.mode,["hook","dispatch","explain","test-policy"]) { o.always_policy_dirs.push(v.clone()) }
         else if k == "--escalate-cmd" && o.mode == "dispatch" { o.escalate_cmd = v.clone() }
         else if k == "--cwd" && o.mode == "explain" { o.cwd = v.clone() }
         else if k == "--tool" && o.mode == "explain" { o.tool = v.clone() }
@@ -90,7 +91,7 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
     if one(o.mode,["hook","dispatch"]) && !dispatch_provider(o.provider) { fail Invalid {} }
     if o.state == "" && (o.off_when_unregistered || o.project_env != "" || !o.ignore_off.is_empty()) { fail Invalid {} }
     if one(o.mode,["replay","diff-policy"]) && o.log == "" { fail Invalid {} }
-    if one(o.mode, ["replay","test-policy"]) && o.policy == "" && o.policy_dirs.is_empty() && o.state == "" { fail Invalid {} }
+    if one(o.mode, ["replay","test-policy"]) && o.policy == "" && o.policy_dirs.is_empty() && o.always_policy_dirs.is_empty() && o.state == "" { fail Invalid {} }
     if o.mode == "explain" && o.cmd == "" && o.file == "" { fail Invalid {} }
     o
 }
@@ -475,7 +476,8 @@ fn run(o: Options) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, st
         } else {
             let builtins_only = v.action == "allow" && !p.loaded && !p.off
             let note = if builtins_only { " (built-in firewall only, no policy loaded)" } else { "" }
-            let policy_info = if p.off { "skipped (built-in blocks only)" }
+            let policy_info = if p.off && p.loaded { "always-on only (${p.rules.len()} rules, ${p.escalations.len()} escalations; scoped policy skipped)" }
+                else if p.off { "skipped (built-in blocks only)" }
                 else if p.loaded { "loaded (${p.rules.len()} rules, ${p.escalations.len()} escalations)" }
                 else if builtins_only { "none (pass --policy FILE or --policy-dir DIR)" }
                 else { "none (built-in defaults only, pass --policy-dir DIR)" }
@@ -506,17 +508,18 @@ fn usage_text() -> str {
   bguard test-policy example.toml --json
 
 bguard dispatch --provider claude --repo-state-dir /etc/bguard/repos
-bguard hook --provider NAME [--audit-log PATH] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl]
+bguard hook --provider NAME [--audit-log PATH] [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--audit LOG.jsonl]
 bguard check [--provider NAME] [--policy FILE] [--policy-dir DIR] [--audit LOG.jsonl] [--stream] [--json]
-bguard dispatch --provider NAME [--audit-log PATH] [--policy FILE] [--policy-dir DIR] [--escalate-cmd PATH] [--escalate-arg ARG ...] [--audit LOG.jsonl]
-bguard explain [--cwd DIR] [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--json]
+bguard dispatch --provider NAME [--audit-log PATH] [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--escalate-cmd PATH] [--escalate-arg ARG ...] [--audit LOG.jsonl]
+bguard explain [--cwd DIR] [--tool NAME] [--cmd CMD] [--file PATH] [--policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--json]
 bguard replay [--policy FILE] [--policy-dir DIR] --log LOG [--provider NAME] [--json]
 bguard diff-policy OLD NEW --log EVENTS.jsonl [--json]
-bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--json]
+bguard test-policy [FILE | --policy FILE] [--policy-dir DIR] [--always-policy-dir DIR] [--json]
 bguard test FILE [--json] (alias for test-policy)
 bguard torture-check --all
 bguard --version
 --policy-dir DIR is repeatable. Directories load in order after the policy file.
+--always-policy-dir DIR is repeatable on hook, dispatch, explain and test-policy and stays enforced even when scope skips --policy-dir.
 --audit-log PATH appends denies, deferrals and Codex hook escalations, best effort.
 Hook and dispatch providers: claude codex antigravity muse droid opencode generic
 Codex PreToolUse: pipe a Bash tool_input.command to bguard hook --provider codex.
@@ -560,7 +563,7 @@ fn known_flags(mode: str) -> Vec<str> {
         _ => "--all",
     }
     if one(mode,["hook","dispatch","explain","test-policy"]) {
-        return "$list --repo-state-dir --project-env --ignore-off-if-env".split(" ")
+        return "$list --always-policy-dir --repo-state-dir --project-env --ignore-off-if-env".split(" ")
     }
     list.split(" ")
 }
@@ -595,7 +598,7 @@ fn usage_reason(a: Vec<str>) -> str {
         i += 1
         if !k.starts_with("-") { return "unexpected argument for bguard $mode" }
         if !flags.contains(k) { return "unknown flag${flag_name(k)} for bguard $mode" }
-        if !seen.insert(k.clone()) && !one(k,["--policy-dir","--ignore-off-if-env","--escalate-arg"]) { return "repeated flag $k" }
+        if !seen.insert(k.clone()) && !one(k,["--policy-dir","--always-policy-dir","--ignore-off-if-env","--escalate-arg"]) { return "repeated flag $k" }
         if one(k, ["--json","--stream","--all","--off-when-unregistered"]) { continue }
         if attached {
             if a[i-1][k.len()+1..].trim() == "" { return "missing value for $k" }
