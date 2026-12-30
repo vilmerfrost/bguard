@@ -155,8 +155,8 @@ fn format_response(v: Verdict, provider: str, diagnostic: bool) -> str {
 }
 
 fn emit(v: Verdict, provider: str, mode: str) -> u8 needs { std.sys.Stdio } {
-    // Codex rejects a hook response with extra top-level fields, even on denial.
-    let diagnostic = mode == "check" || (mode == "dispatch" && provider != "codex")
+    // Both Claude and Codex require the native hook schema on dispatch.
+    let diagnostic = mode == "check" || (mode == "dispatch" && !one(provider, ["claude", "codex"]))
     let line = format_response(v,provider,diagnostic)
     let sent = try std.sys.Stdio.write_out("$line\n")
     if !sent.is_ok() || (!one(mode,["hook","dispatch"]) && v.action != "allow") {

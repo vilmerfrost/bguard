@@ -59,6 +59,7 @@ fn separator(c: u8) -> bool {
 struct ShellVars {
     home: str = "", tmp: str = "", pwd: str = "", user: str = "",
     locals: Map<str,str> = Map.new<str,str>(), remaining: u64 = 1048576,
+    protected_heredoc: bool = false,
 }
 
 fn ident_byte(b: u8, first: bool) -> bool {
@@ -123,6 +124,7 @@ fn nested(s: str, mut i: u64, stop: u8, depth: u64, directory: str,
     let local = vars.clone()
     let _ = sequence(s,mut i,stop,depth,directory,mut out,mut local)?
     vars.remaining = local.remaining
+    vars.protected_heredoc = local.protected_heredoc
 }
 
 fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
@@ -243,6 +245,7 @@ fn child_script(script: str, c: Command, removed: Vec<str>, mut out: Vec<Command
     let pos: u64 = 0
     let _ = sequence(script,mut pos,0,c.depth + 1,c.directory,mut out,mut local)?
     vars.remaining = local.remaining
+    vars.protected_heredoc = local.protected_heredoc
 }
 
 fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars) -> str fails { Invalid } {

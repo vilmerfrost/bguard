@@ -35,7 +35,7 @@ fn expected_wire(provider: str, code: str, reason: str) -> str {
     let action = if allow { "allow" } else { "deny" }
     let rule = if allow { "default" } else { code.clone() }
     if one(provider,["claude","droid","codex"]) {
-        let diagnostic = if allow || provider == "codex" { "" } else { "\"deny_code\":\"$code\",\"reason\":\"$reason\"," }
+        let diagnostic = if !allow && provider == "droid" { "\"deny_code\":\"$code\",\"reason\":\"$reason\"," } else { "" }
         return "{${diagnostic}\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"$action\",\"permissionDecisionReason\":\"$rule - $reason\"}}\n"
     }
     "{\"action\":\"$action\",\"rule\":\"$rule\",\"reason\":\"$reason\",\"deny_code\":\"$code\"}\n"

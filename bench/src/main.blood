@@ -64,7 +64,7 @@ fn sample(f: Fixture, spec: Sample) needs { std.sys.Process, std.sys.Stdio } fai
         let out = std.sys.IoChild.close(move child)?
         samples.push(std.perf.now_ns() - start)
         let correct = if code == "" { out.stdout == "{}\n" } else {
-            out.stdout.contains("\"permissionDecision\":\"deny\"") && out.stdout.contains("\"deny_code\":\"$code\"")
+            out.stdout.contains("\"permissionDecision\":\"deny\"") && out.stdout.contains("\"permissionDecisionReason\":\"$code - ")
         }
         if out.status != (std.sys.Exit.Code { code: 0 }) || !correct || out.stderr != "" {
             fail std.sys.io(.Invalid,"unexpected dispatch response")

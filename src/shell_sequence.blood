@@ -1,7 +1,7 @@
 namespace bguard
 
 struct HereDoc {
-    delimiter: str, strip: bool, quoted: bool, shell: bool,
+    delimiter: str, strip: bool, quoted: bool, shell: bool, file_write: bool = false,
 }
 
 // A newline starts the queued bodies even after a pipeline. Quoted data is
@@ -17,6 +17,8 @@ fn heredocs(s: str, mut i: u64, docs: Vec<HereDoc>, depth: u64, dir: str,
             if doc.strip { while peek(s,at) == 9 { at += 1 } }
             if s[at..end] == doc.delimiter {
                 let body = s[start..i].clone()
+                // Remember only the marker. Never put literal file data in argv or traces.
+                if doc.file_write && body.contains(".env") { vars.protected_heredoc = true }
                 let pos: u64 = 0
                 if doc.shell {
                     nested(body,mut pos,0,depth + 1,dir,mut out,mut vars)?
@@ -271,6 +273,9 @@ fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: V
         if directory.len() > vars.remaining { fail Invalid {} }
         vars.remaining -= directory.len()
         directory = wrapped(mut c,mut out,body,mut vars)?
+        if first_doc < docs.len() && !c.argv.is_empty() && base_name(c.argv[0]) == "cat" && !c.writes.is_empty() {
+            for j in first_doc..docs.len() { docs[j].file_write = true }
+        }
         if !c.argv.is_empty() && shell_name(base_name(c.argv[0])) {
             // The input of "cat <<EOF | sh" belongs to the same pipeline.
             let begin = if piped { pipe_docs } else { first_doc }

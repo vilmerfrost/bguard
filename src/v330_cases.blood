@@ -15,10 +15,29 @@ fn fence_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
                 v.reason != "$label (${pair.1}) is fenced or links to a protected file. Use a public example file or a managed reference." { return false }
         }
     }
-    evaluate(ToolEvent { command: "cat public.txt" },p).action == "allow"
+    evaluate(ToolEvent { command: "cat public.txt" },p).action == "allow" && shell_guidance_cases()
 }
 
-test "compiled fence keeps public SSH keys, env examples and all eight built-ins blocked" {
+fn shell_guidance_cases() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let p = Policy {}
+    let hint = "use native Write/Edit or bedit MCP instead of Bash"
+    let header = "cat <<'EOF' > test.blood\n"
+    let large = "x"
+    while large.len() < 65536 { large = "$large$large" }
+    for pair in [("${header}literal '.env'\nEOF\n","secret"),("${header}unfinished","syntax"),
+        ("cat <<'EOF > test.blood","syntax"),("${header}$large\nEOF\n","syntax"),
+        ("echo .env","secret"),("printf .env","secret"),("tee .env","secret"),("cat > .env","secret")] {
+        let v = route(ToolEvent { tool_name: "Bash", command: pair.0.clone() },p)
+        if v.action != "deny" || v.deny_code != pair.1 || v.reason.split(hint).len() != 2 { return false }
+    }
+    let read = evaluate(ToolEvent { command: "cat .env" },p)
+    read.action == "deny" && read.deny_code == "secret" &&
+        read.reason == "Argument 2 (.env) is fenced or links to a protected file. Use a public example file or a managed reference." &&
+        evaluate(ToolEvent { command: "${header}hello\nEOF\n" },p).action == "allow" &&
+        evaluate(ToolEvent { command: "cat <<'EOF'\n.env\nEOF\n" },p).action == "allow"
+}
+
+test "compiled fence blocks protected paths and gives shell write guidance" {
     provide { std.sys.Host } { assert fence_cases() }
 }
 

@@ -115,7 +115,7 @@ fn direct_cases() -> bool needs { std.sys.Process, std.os.Libc, std.sys.Clock, s
         let m = object_fields(m_text)?
         let body_text = pick(m,["hookSpecificOutput"])?.to_owned()
         let body = object_fields(body_text)?
-        if string_value(pick(body,["permissionDecision"])?)? != "deny" ||
+        if m.spans.len() != 1 || string_value(pick(body,["permissionDecision"])?)? != "deny" ||
            string_value(pick(body,["hookEventName"])?)? != "PreToolUse" ||
            string_value(pick(body,["permissionDecisionReason"])?)? != "protected-path - Protected file" { return false }
         std.sys.Stdio.CaptureControl.clear_stdout()
@@ -354,13 +354,13 @@ test "dispatch bounds raw input before reading policy and denies invalid bytes" 
         provide { std.sys.Stdio.Capture } {
             std.sys.Stdio.CaptureControl.feed([255u8])
             assert dispatch(o) == 0
-            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("\"deny_code\":\"event\"")
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == expected_wire("claude","event","invalid input encoding")
         }
         provide { std.sys.Stdio.Capture } {
             o.policy = "missing.toml"
             std.sys.Stdio.CaptureControl.feed_text("$raw ")
             assert dispatch(o) == 0
-            assert std.sys.Stdio.CaptureControl.stdout_text()?.contains("\"deny_code\":\"event\"")
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == expected_wire("claude","event","oversized or unreadable input")
         }
     }
 }

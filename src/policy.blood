@@ -440,14 +440,32 @@ pub fn evaluate(e: ToolEvent, p: Policy) -> Verdict needs { std.sys.Fs, std.sys.
 }
 
 fn evaluate_with_targets(e: ToolEvent, p: Policy, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
+    let v = evaluate_event(e,p,mut dest)
+    if v.action == "deny" && one(v.deny_code,["secret","syntax"]) && e.command != "" &&
+        (e.command.contains("<<") || e.command.contains(">") || e.command.contains("tee") ||
+         e.command.contains("echo") || e.command.contains("printf")) {
+        let advice = "use native Write/Edit or bedit MCP instead of Bash"
+        if !v.reason.contains(advice) {
+            v.reason.push(" To write source or test files (even containing literal '.env' or 'kill' strings), $advice.")
+        }
+    }
+    v
+}
+
+fn evaluate_event(e: ToolEvent, p: Policy, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     dest.home = std.sys.Env.var("HOME") ?? ""
     let cmds = Vec.new<Command>()
     if e.command != "" {
         cmds = try {
-            if !e.command.contains("~") && !e.command.contains("$$") { parse_shell(e.command)? } else {
-                let vars = ShellVars { home: dest.home.clone(), tmp: std.sys.Env.var("TMPDIR") ?? "",
-                    pwd: std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone(), user: std.sys.Env.var("USER") ?? "" }
-                parse_with_vars(e.command,mut vars)?
+            let expand = e.command.contains("~") || e.command.contains("$$")
+            if !expand && !e.command.contains("<<") { parse_shell(e.command)? } else {
+                let vars = if expand {
+                    ShellVars { home: dest.home.clone(), tmp: std.sys.Env.var("TMPDIR") ?? "",
+                        pwd: std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone(), user: std.sys.Env.var("USER") ?? "" }
+                } else { ShellVars {} }
+                let parsed = parse_with_vars(e.command,mut vars)?
+                if vars.protected_heredoc { return deny("secret","The redirected heredoc contains a protected .env reference.") }
+                parsed
             }
         } catch { Invalid { .. } => return deny("syntax","Unresolved shell syntax. Check quoting and submit one complete command.") }
     } else if e.file_path == "" { return deny("event","empty event") }

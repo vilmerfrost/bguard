@@ -21,8 +21,9 @@ fn successful(out: std.sys.Output) -> bool {
 }
 
 fn blocked(out: std.sys.Output, code: str) -> bool {
-    successful(out) && out.stdout.contains("\"permissionDecision\":\"deny\"") &&
-        out.stdout.contains("\"deny_code\":\"$code\"") && out.stdout.contains("\"hookSpecificOutput\"")
+    let fields = object_fields(out.stdout) ?? { return false }
+    successful(out) && fields.spans.len() == 1 && fields.spans.contains("hookSpecificOutput") &&
+        out.stdout.contains("\"permissionDecision\":\"deny\"") && out.stdout.contains("\"permissionDecisionReason\":\"$code - ")
 }
 
 fn sentinel_case(root: str, block: bool) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
