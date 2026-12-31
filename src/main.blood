@@ -16,6 +16,16 @@ struct Options {
     exit_code: bool = false, filter: str = "", rule_filter: str = "", only_failures: bool = false, flag_order: bool = false,
 }
 
+fn is_known_bguard_flag(word: str) -> bool {
+    is_help_flag(word) || word == "--version" || word == "-V" || one(word, [
+        "--provider","--policy","--policy-dir","--always-policy-file","--always-policy-dir",
+        "--repo-state-dir","--project-env","--ignore-off-if-env","--audit","--audit-log",
+        "--stream","--json","--cwd","--tool","--cmd","--file","--exit-code",
+        "--off-when-unregistered","--escalate-cmd","--escalate-arg","--log",
+        "--filter","--rule","--only-failures","--flag-order","--all",
+    ])
+}
+
 fn option_key(mode: str, word: str) -> str {
     if mode == "explain" {
         if word.starts_with("--cmd=") { return "--cmd" }
@@ -70,9 +80,17 @@ fn options(a: Vec<str>) -> Options fails { Invalid } {
         if k == "--flag-order" && o.mode == "test-policy" { o.flag_order = true; continue }
         if k == "--stream" && o.mode == "check" { o.stream = true; continue }
         if !attached && i >= a.len() { fail Invalid {} }
+        if !attached && one(k,["--cmd","--file"]) {
+            if a[i] == "--" {
+                i += 1
+                if i >= a.len() { fail Invalid {} }
+            } else if is_known_bguard_flag(a[i]) {
+                fail Invalid {}
+            }
+        }
         let v = if attached { a[i-1][k.len()+1..].clone() } else { a[i].clone() }
         if v.trim() == "" && !(o.mode == "dispatch" && k == "--escalate-cmd") { fail Invalid {} }
-        if v.starts_with("--") && k != "--cmd" && k != "--file" { fail Invalid {} }
+        if !attached && (v.starts_with("--") || is_help_flag(v) || v == "-V") && !one(k,["--cmd","--file"]) { fail Invalid {} }
         if !attached { i += 1 }
         if k == "--provider" && one(o.mode, ["check","hook","dispatch","replay"]) && valid_provider(v) { o.provider = v.clone() }
         else if k == "--policy" && o.policy == "" { o.policy = v.clone() }
@@ -673,8 +691,17 @@ fn usage_reason(a: Vec<str>) -> str {
             continue
         }
         if i >= a.len() || (a[i].trim() == "" && !one(k,["--escalate-cmd","--escalate-arg"])) { return "missing value for $k" }
+        if one(k,["--cmd","--file"]) {
+            if a[i] == "--" {
+                i += 1
+                if i >= a.len() || a[i].trim() == "" { return "missing value for $k" }
+            } else if is_known_bguard_flag(a[i]) {
+                return "missing value for $k"
+            }
+        } else if (a[i].starts_with("--") || is_help_flag(a[i]) || a[i] == "-V") && k != "--escalate-arg" {
+            return "missing value for $k"
+        }
         let v = a[i]
-        if v.starts_with("--") && !one(k,["--cmd","--file","--escalate-arg"]) { return "missing value for $k" }
         i += 1
         let valid = if k == "--provider" { valid_provider(v) && (!one(mode,["hook","dispatch"]) || dispatch_provider(v)) }
             else if k == "--project-env" { env_name(v) }

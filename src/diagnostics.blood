@@ -207,8 +207,187 @@ fn with_metadata(line: str, v: Verdict, fields: str) -> str {
     out
 }
 
+fn is_secret_header_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed == "" { return false }
+    if bsafe.redact.is_secret_key(trimmed) { return true }
+    let low = lower_ascii(trimmed)
+    for token in ["auth", "token", "secret", "key", "pass", "cookie", "cred", "session", "sig"] {
+        if low.contains(token) { return true }
+    }
+    false
+}
+
+fn is_secret_flag_key(key: str) -> bool {
+    let low = lower_ascii(key)
+    bsafe.redact.is_secret_key(key) || one(low, ["auth", "basic-auth", "user-pass", "proxy-user", "bearer-token"])
+}
+
+fn is_secret_query_key(key: str) -> bool {
+    let low = lower_ascii(key)
+    bsafe.redact.is_secret_key(key) || one(low, [
+        "auth", "key", "sig", "signature", "token", "access_token", "api_key", "apikey",
+        "secret", "password", "passwd", "pass", "jwt", "bearer", "session", "cookie", "cred", "credential",
+    ])
+}
+
+fn redact_query_params(s: str) -> str {
+    if !s.contains("=") || (!s.contains("?") && !s.contains("&") && !s.contains("#")) { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '&' || b == '#' {
+            let kstart = i + 1
+            let kend = kstart
+            while kend < s.len() {
+                let kb = s.byte(kend)
+                if std.text.is_ascii_alnum(kb) || kb == '_' || kb == '-' || kb == '.' { kend += 1 } else { break }
+            }
+            if kend > kstart && kend < s.len() && s.byte(kend) == '=' && is_secret_query_key(s[kstart..kend].clone()) {
+                let vstart = kend + 1
+                let vend = vstart
+                while vend < s.len() {
+                    let vb = s.byte(vend)
+                    if vb == '&' || vb == '#' || vb == ' ' || vb == '\t' || vb == '\n' ||
+                        vb == 39 || vb == '"' || vb == '|' || vb == ';' || vb == ')' || vb == '>' || vb == '<' { break }
+                    vend += 1
+                }
+                if vend > vstart && s[vstart..vend] != bsafe.redact.MARK {
+                    out.push(s[from..vstart])
+                    out.push(bsafe.redact.MARK)
+                    from = vend
+                    i = vend
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if from == 0 { return s.clone() }
+    out.push(s[from..])
+    out
+}
+
+fn redact_user_pass(s: str) -> str {
+    let colon = s.find(":") ?? s.len()
+    if colon < s.len() {
+        return "${s[..colon]}:${bsafe.redact.MARK}"
+    }
+    bsafe.redact.MARK.clone()
+}
+
+fn redact_trace_str(s: str) -> str {
+    let out = redact_query_params(bsafe.redact.redact(s))
+    if out.starts_with("--") {
+        let eq = out.find("=") ?? out.len()
+        if eq < out.len() {
+            let flag_key = out[2..eq].clone()
+            let val = out[eq + 1..].clone()
+            if val != "" && val != bsafe.redact.MARK {
+                if one(lower_ascii(flag_key), ["user", "proxy-user"]) {
+                    return "${out[..eq + 1]}${redact_user_pass(val)}"
+                }
+                if lower_ascii(flag_key) == "header" {
+                    return "${out[..eq + 1]}${redact_header_value(val)}"
+                }
+                if is_secret_flag_key(flag_key) {
+                    return "${out[..eq + 1]}${bsafe.redact.MARK}"
+                }
+            }
+        }
+    }
+    out
+}
+
+fn redact_header_value(s: str) -> str {
+    let out = redact_trace_str(s)
+    let colon = out.find(":") ?? out.len()
+    if colon < out.len() && is_secret_header_name(out[..colon].clone()) {
+        let rest = out[colon + 1..].trim()
+        if rest != "" && rest != bsafe.redact.MARK {
+            return "${out[..colon]}: ${bsafe.redact.MARK}"
+        }
+    }
+    out
+}
+
+fn redact_assignment_trace(s: str) -> str {
+    let out = redact_trace_str(s)
+    let eq = out.find("=") ?? out.len()
+    if eq < out.len() {
+        let name = out[..eq].clone()
+        let low = lower_ascii(name)
+        if out[eq + 1..] != "" && out[eq + 1..] != bsafe.redact.MARK &&
+            (is_secret_flag_key(name) || low.ends_with("_auth") || low.ends_with("-auth")) {
+            return "${out[..eq + 1]}${bsafe.redact.MARK}"
+        }
+    }
+    out
+}
+
+fn redact_argv_trace(args: Vec<str>, prog: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let is_http = one(prog, ["curl", "wget", "http", "https", "xh"])
+    let i: u64 = 0
+    while i < args.len() {
+        let w = args[i]
+        let red = redact_trace_str(w)
+        if is_http && w.len() > 2 && (w.starts_with("-u") || w.starts_with("-U")) {
+            red = "${w[..2]}${redact_user_pass(w[2..].clone())}"
+        } else if is_http && w.len() > 2 && w.starts_with("-H") {
+            red = "${w[..2]}${redact_header_value(w[2..].clone())}"
+        } else if is_http && w.len() > 2 && w.starts_with("-b") && w[2..].contains("=") {
+            red = "-b${bsafe.redact.MARK}"
+        }
+        out.push(red)
+        if i + 1 < args.len() {
+            let next = args[i + 1]
+            if one(w, ["-H", "--header"]) {
+                out.push(redact_header_value(next))
+                i += 2
+                continue
+            }
+            if is_http && one(w, ["-u", "--user", "-U", "--proxy-user"]) {
+                out.push(redact_user_pass(next))
+                i += 2
+                continue
+            }
+            if is_http && one(w, ["-b", "--cookie"]) && next.contains("=") {
+                out.push(bsafe.redact.MARK.clone())
+                i += 2
+                continue
+            }
+            if w.starts_with("--") && !w.contains("=") && is_secret_flag_key(w[2..].clone()) &&
+                !next.starts_with("--") && next != "-" {
+                out.push(bsafe.redact.MARK.clone())
+                i += 2
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn redact_command_trace(c: Command) -> Command {
+    let out = c.clone()
+    let prog = if !c.argv.is_empty() { lower_ascii(base_name(c.argv[0])) } else { "" }
+    out.argv = redact_argv_trace(c.argv, prog)
+    out.assignments = [redact_assignment_trace(a) for a in c.assignments]
+    out.redirects = [redact_trace_str(r) for r in c.redirects]
+    out.writes = [redact_trace_str(w) for w in c.writes]
+    out.wrapper_args = [redact_assignment_trace(w) for w in redact_argv_trace(c.wrapper_args, "")]
+    out.wrappers = [redact_trace_str(w) for w in c.wrappers]
+    out.directory = redact_trace_str(c.directory)
+    out
+}
+
 fn format_explain_json(v: Verdict, p: Policy) -> str {
-    let body = with_metadata(std.json.encode(v),v,layer_fields(p))
+    let safe = v.clone()
+    safe.commands = [redact_command_trace(c) for c in v.commands]
+    let body = with_metadata(std.json.encode(safe),safe,layer_fields(p))
     "{\"policy_loaded\":${p.loaded},\"scope_off\":${p.off},\"scope\":\"${p.scope}\",${body[1..]}"
 }
 
@@ -221,7 +400,7 @@ fn format_explain_text(v: Verdict, p: Policy) -> str {
         else if builtins_only { "none (pass --policy FILE or --policy-dir DIR)" }
         else { "none (built-in defaults only, pass --policy-dir DIR)" }
     let code = if v.deny_code != "" && v.deny_code != v.rule { " code=${v.deny_code}" } else { "" }
-    let commands = [std.json.encode(c.argv) for c in v.commands]
+    let commands = [std.json.encode(redact_command_trace(c).argv) for c in v.commands]
     let out = "${v.action} [${v.rule}]$code ${v.reason}$note\nscope: ${p.scope}\npolicy: $policy_info"
     if !p.layers.is_empty() {
         let items = ["${l.scope}:${l.source}=${l.status}(rules=${l.rules})" for l in p.layers]

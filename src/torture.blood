@@ -307,6 +307,8 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     results.push(latency < 100000)
     names.push("built-in remote-exec, fork bomb and raw block-device safety floor (0 false positives)")
     results.push(remote_exec_and_safety_cases())
+    names.push("secret-safe explain traces and strict missing-value flag parsing")
+    results.push(explain_redaction_and_flag_cases() ?? false)
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]
