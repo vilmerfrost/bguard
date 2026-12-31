@@ -77,16 +77,16 @@ fn closed_scope(base: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std
     std.sys.write_text("$base/one.toml","[[rules]]\nid='one'\naction='deny'")?
     let o = options(["dispatch","--provider","generic","--policy","$base/one.toml","--repo-state-dir",state.clone()])?
     for body in ["---\r\nstatus: off\r\n---\r\n","---\nstatus:\toff\t# note\n---"] {
-        std.sys.write_text("$record/profile.md",body)?
+        std.sys.write_text("$record/profile.md",body)? // bsynth-ok: torture fixture writes isolated temp profile
         if !(repo_scope(state,root).status is .Off) || !scoped_policy(o,repo)?.off { return false }
     }
     for body in ["---\nstatus: off\n","\u{feff}---\nstatus: off\n---\n","---\nstatus: OFF\n---\n","---\nstatus: off\n\rstatus: on\n---\n",""] {
-        std.sys.write_text("$record/profile.md",body)?
+        std.sys.write_text("$record/profile.md",body)? // bsynth-ok: torture fixture writes isolated temp profile
         if (repo_scope(state,root).status is .Off) { return false }
     }
     std.sys.write_text("$record/profile.md","---\nstatus: off\n---\n")?
     for body in ["","\n","code/demo\n","$repo\nextra\n"] {
-        std.sys.write_text("$record/repo-path",body)?
+        std.sys.write_text("$record/repo-path",body)? // bsynth-ok: torture fixture writes isolated temp path
         if (repo_scope(state,root).status is .Off) { return false }
     }
     std.sys.Fs.remove("$record/repo-path")?

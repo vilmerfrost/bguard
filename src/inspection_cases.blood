@@ -75,7 +75,7 @@ fn inspection_cases(dir: str) -> bool needs { std.sys.Process, std.sys.Fs } fail
     std.sys.Fs.symlink(exe,"$root/bin/bguard")?
     std.sys.Fs.symlink("/bin/cat","$root/linked/bguard")?
     std.sys.Fs.symlink("private-example.key","$root/alias")?
-    for name in ["bguard","fake-bguard"] { std.sys.write_text("$root/$name","#!/bin/sh\nexit 1\n")? }
+    for name in ["bguard","fake-bguard"] { std.sys.write_text("$root/$name","#!/bin/sh\nexit 1\n")? } // bsynth-ok: torture fixture writes two temp scripts
     let p = Policy { image: running_image() }
     provide { std.sys.Env.Test } {
         std.sys.Env.TestControl.set("PATH","$root/missing:$root/bin")

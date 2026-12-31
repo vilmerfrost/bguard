@@ -7,7 +7,7 @@ fn cli_fixture(args: Vec<str>, raw: str, home: str) -> std.sys.Output needs { st
     cmd.args = args.clone()
     cmd.timeout_ns = 10000000000
     if home != "" { cmd.env = .Some(["HOME=$home","GUARD_MODE=strict","BGUARD_VERSION=old","BGUARD_DISPATCHED=0"]) }
-    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())?
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions.piped())? // bsynth-ok: short-lived single-process bguard CLI test fixture
     let sent = try child.write_all(raw)
     if !sent.is_ok() {
         std.sys.IoChild.abort(move child)
@@ -218,8 +218,8 @@ fn explain_scopes(base: str) -> bool needs { std.sys.Fs, std.sys.Process } fails
     cmd.timeout_ns = 10000000000
     for scope in ["scope_off","scope_on","scope_unresolved","scope_unregistered"] {
         cmd.cwd = if scope == "scope_unregistered" { base.clone() } else { repo.clone() }
-        if scope == "scope_on" { std.sys.write_text("$base/state/demo/profile.md","---\nstatus: on\n---")? }
-        if scope == "scope_unresolved" { std.sys.write_text("$base/state/demo/profile.md","---\nstatus: off")? }
+        if scope == "scope_on" { std.sys.write_text("$base/state/demo/profile.md","---\nstatus: on\n---")? } // bsynth-ok: torture fixture writes isolated temp profile
+        if scope == "scope_unresolved" { std.sys.write_text("$base/state/demo/profile.md","---\nstatus: off")? } // bsynth-ok: torture fixture writes isolated temp profile
         cmd.args = ["explain","--cmd","git status","--repo-state-dir","$base/state","--off-when-unregistered","--policy",policy.clone()]
         let plain = std.sys.Process.run_status(cmd)?
         let active = scope == "scope_on" || scope == "scope_unresolved"

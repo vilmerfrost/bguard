@@ -40,7 +40,7 @@ fn scope_cases(base: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, 
     std.sys.write_text("$gitdir/gitdir","$linked/.git\n")?
     if main_repo(linked)? != root { return false }
     for saved in ["../code/demo",other.clone(),"$repo/missing"] {
-        std.sys.write_text("$record/repo-path",saved)?
+        std.sys.write_text("$record/repo-path",saved)? // bsynth-ok: torture fixture writes isolated temp path
         if (repo_scope(state,root).status is .Off) { return false }
     }
     std.sys.write_text("$record/repo-path","$base/alias")?

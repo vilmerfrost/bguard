@@ -1,0 +1,226 @@
+namespace bguard
+
+fn remote_fetcher(name: str) -> bool {
+    one(name, ["curl", "wget", "wget2", "fetch"])
+}
+
+fn is_versioned_python(name: str) -> bool {
+    let rest = if name.starts_with("python3.") { name[8..] }
+        else if name.starts_with("python2.") { name[8..] }
+        else { return false }
+    if rest.is_empty() { return false }
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+fn script_interpreter(name: str) -> bool {
+    one(name, ["python", "python2", "python3", "perl", "ruby", "node", "nodejs", "php", "lua", "pwsh", "deno", "bun"]) ||
+        is_versioned_python(name)
+}
+
+fn extra_shell(name: str) -> bool {
+    one(name, ["ash", "csh", "tcsh", "mksh", "pdksh", "rbash"])
+}
+
+fn exec_sink(name: str) -> bool {
+    shell_name(name) || extra_shell(name) || one(name, ["eval", "source", "."]) || script_interpreter(name)
+}
+
+fn command_fetches_remote(c: Command) -> bool {
+    !c.argv.is_empty() && remote_fetcher(folded_name(c.argv[0]))
+}
+
+fn command_emits_remote(c: Command) -> bool {
+    command_fetches_remote(c) || c.remote_pipe || c.remote_input || c.remote_redirect
+}
+
+fn commands_have_remote_fetcher(out: Vec<Command>, first: u64) -> bool {
+    for i in first..out.len() {
+        if command_emits_remote(out[i]) { return true }
+    }
+    false
+}
+
+fn has_remote_placeholder(w: str) -> bool {
+    w.contains("<substitution>") || w.contains("<process>")
+}
+
+fn interpreter_flag_takes_value(name: str, flag: str) -> bool {
+    if one(name, ["node", "nodejs", "bun"]) {
+        return one(flag, ["--require", "--import", "--loader", "--conditions", "--env-file", "--title", "--max-old-space-size"])
+    }
+    if name == "python" || name == "python2" || name == "python3" || is_versioned_python(name) {
+        return flag == "--check-hash-based-pycs"
+    }
+    if name == "php" { return one(flag, ["--file", "--define"]) }
+    false
+}
+
+fn interpreter_short_takes_value(name: str, w: str) -> bool {
+    let letters: str = if name == "python" || name == "python2" || name == "python3" || is_versioned_python(name) { "mWQX" }
+        else if one(name, ["node", "nodejs"]) { "rC" }
+        else if name == "perl" { "IMmxd" }
+        else if name == "ruby" { "IrKCE" }
+        else if name == "php" { "cdfzBFR" }
+        else if name == "lua" { "l" }
+        else { "" }
+    if letters == "" || w.len() < 2 { return false }
+    let last = w.byte(w.len() - 1)
+    has_byte(letters, last)
+}
+
+fn interpreter_inline_or_script(name: str, a: Vec<str>) -> bool {
+    let i: u64 = 1
+    let is_py = name == "python" || name == "python2" || name == "python3" || is_versioned_python(name)
+    let is_node = one(name, ["node", "nodejs", "bun"])
+    let is_perl = name == "perl"
+    let is_ruby = name == "ruby"
+    let is_php = name == "php"
+    let is_lua = name == "lua"
+    let is_pwsh = name == "pwsh"
+    let is_deno = name == "deno"
+    while i < a.len() {
+        let w = a[i]
+        i += 1
+        if w == "--" {
+            return i < a.len() && has_remote_placeholder(a[i])
+        }
+        if is_deno && i == 2 && w == "eval" {
+            for j in i..a.len() { if has_remote_placeholder(a[j]) { return true } }
+            return false
+        }
+        if !w.starts_with("-") || w == "-" {
+            return has_remote_placeholder(w)
+        }
+        if w.starts_with("--") {
+            let eq = w.find("=") ?? w.len()
+            let flag = lower_ascii(w[..eq].clone())
+            let inline_long = (is_node && one(flag, ["--eval", "--print"])) ||
+                (is_pwsh && one(flag, ["--command", "--encodedcommand"]))
+            if inline_long {
+                if eq < w.len() { if has_remote_placeholder(w[eq + 1..]) { return true } }
+                else if i < a.len() { if has_remote_placeholder(a[i]) { return true }; i += 1 }
+            } else if eq == w.len() && interpreter_flag_takes_value(name, flag) && i < a.len() {
+                i += 1
+            }
+            continue
+        }
+        if is_pwsh {
+            let lf = lower_ascii(w)
+            if one(lf, ["-c", "-command", "-e", "-encodedcommand"]) {
+                if i < a.len() && has_remote_placeholder(a[i]) { return true }
+                if i < a.len() { i += 1 }
+                continue
+            }
+        }
+        let code_chars: str = if is_py { "c" }
+            else if is_perl { "eE" }
+            else if is_ruby { "e" }
+            else if is_node { "ep" }
+            else if is_php { "r" }
+            else if is_lua { "e" }
+            else { "" }
+        let matched_code = false
+        for k in 1..w.len() {
+            if has_byte(code_chars, w.byte(k)) {
+                matched_code = true
+                if k + 1 < w.len() {
+                    if has_remote_placeholder(w[k + 1..]) { return true }
+                } else if i < a.len() {
+                    if has_remote_placeholder(a[i]) { return true }
+                    i += 1
+                }
+                break
+            }
+        }
+        if !matched_code && interpreter_short_takes_value(name, w) && i < a.len() {
+            i += 1
+        }
+    }
+    false
+}
+
+fn remote_input_executes(name: str, a: Vec<str>) -> bool {
+    if a.is_empty() { return false }
+    if has_remote_placeholder(a[0]) { return true }
+    if one(name, ["eval", "source", "."]) { return true }
+    if shell_name(name) || extra_shell(name) {
+        let at = shell_script(a, 1)
+        if at < a.len() && has_remote_placeholder(a[at]) { return true }
+        let prog = false
+        let op = shell_operand(a, 1, mut prog)
+        if op < a.len() && has_remote_placeholder(a[op]) { return true }
+        return false
+    }
+    if script_interpreter(name) {
+        return interpreter_inline_or_script(name, a)
+    }
+    false
+}
+
+fn remote_exec_verdict(c: Command, name: str) -> Verdict {
+    if c.remote_pipe && exec_sink(name) {
+        return deny("remote-exec", "Piping remote downloads directly into $name executes unreviewed code. Download to a local file and inspect it first.")
+    }
+    if c.remote_redirect && exec_sink(name) {
+        return deny("remote-exec", "Redirecting remote downloads directly into $name executes unreviewed code. Download to a local file and inspect it first.")
+    }
+    if c.remote_input && !c.argv.is_empty() && remote_input_executes(name, c.argv) {
+        let label = if has_remote_placeholder(c.argv[0]) { "shell" } else { name.clone() }
+        return deny("remote-exec", "Executing remote downloaded content with $label runs unreviewed code. Download to a local file and inspect it first.")
+    }
+    Verdict {}
+}
+
+fn ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+fn ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn raw_block_device(path: str) -> bool {
+    if !path.starts_with("/dev/") { return false }
+    let dev = path[5..]
+    if dev.contains("/") || dev.is_empty() { return false }
+    if (dev.starts_with("sd") || dev.starts_with("hd") || dev.starts_with("vd")) && dev.len() >= 3 && ascii_alpha(dev.byte(2)) { return true }
+    if dev.starts_with("xvd") && dev.len() >= 4 && ascii_alpha(dev.byte(3)) { return true }
+    if dev.starts_with("nvme") && dev.len() >= 5 && ascii_digit(dev.byte(4)) { return true }
+    if dev.starts_with("disk") && dev.len() >= 5 && ascii_digit(dev.byte(4)) { return true }
+    if dev.starts_with("rdisk") && dev.len() >= 6 && ascii_digit(dev.byte(5)) { return true }
+    if dev.starts_with("mmcblk") && dev.len() >= 7 && ascii_digit(dev.byte(6)) { return true }
+    if dev.starts_with("loop") && dev.len() >= 5 && ascii_digit(dev.byte(4)) { return true }
+    if dev.starts_with("dm-") && dev.len() >= 4 && ascii_digit(dev.byte(3)) { return true }
+    if dev.starts_with("md") && dev.len() >= 3 && ascii_digit(dev.byte(2)) { return true }
+    if dev.starts_with("mtd") && dev.len() >= 4 && ascii_digit(dev.byte(3)) { return true }
+    false
+}
+
+fn destructive_disk_command(name: str, a: Vec<str>) -> bool {
+    if name == "blkdiscard" { return true }
+    if name == "wipefs" {
+        for i in 1..a.len() {
+            let w = a[i]
+            if one(w, ["-a", "--all", "-o", "--offset", "-f", "--force"]) ||
+                w.starts_with("--offset=") || (w.starts_with("-") && !w.starts_with("--") && (w.contains("a") || w.contains("o"))) {
+                return true
+            }
+        }
+        return false
+    }
+    if name == "diskutil" && a.len() >= 2 {
+        let sub = lower_ascii(a[1])
+        if one(sub, ["erasedisk", "erasevolume", "partitiondisk", "zerodisk", "secureerase", "randomdisk", "reformat"]) {
+            return true
+        }
+        if sub == "apfs" && a.len() >= 3 {
+            return one(lower_ascii(a[2]), ["deletecontainer", "deletevolume", "erasevolume"])
+        }
+    }
+    if one(name, ["tee", "cp", "mv", "install", "truncate"]) {
+        for i in 1..a.len() {
+            let w = a[i]
+            if w.starts_with("/dev/") && raw_block_device(std.path.normalize(w)) { return true }
+        }
+    }
+    false
+}

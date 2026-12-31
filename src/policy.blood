@@ -241,6 +241,7 @@ fn gh_command(a: Vec<str>) -> Verdict {
 }
 
 fn critical(path: str, home: str) -> bool {
+    if raw_block_device(path) { return true }
     if one(path,["/","/*","~","~/*","/etc","/private/etc","/private/var","/usr","/bin","/sbin","/System","/Library","/var","/boot","/home","/Users","/root"]) { return true }
     if home != "" && (path == home || path == "$home/*") { return true }
     for prefix in ["/etc/","/private/etc/","/usr/","/bin/","/sbin/","/System/"] {
@@ -290,6 +291,11 @@ fn hard(policy: bsafe.fence.CompiledFence, c: Command, cwd: str, p: Policy, e: T
     for target in c.redirects {
         if !safe_argument(policy,root,target) { return protected_operand("Redirection",target) }
     }
+    for target in c.writes {
+        if raw_block_device(std.path.normalize(target)) {
+            return deny("destructive","Writing directly to a raw block device can destroy disk partitions or data.")
+        }
+    }
     for env in c.assignments {
         if !safe_argument(policy,root,env) { return protected_operand("Assignment",env) }
     }
@@ -306,11 +312,14 @@ fn hard(policy: bsafe.fence.CompiledFence, c: Command, cwd: str, p: Policy, e: T
     if a[0].contains("/") {
         if (try std.sys.Fs.resolve(std.path.join(root,a[0]))) is .Ok(real) {
             let alias = lower_ascii(base_name(real))
-            if destructive_program(alias) || one(alias,["git","gh"]) { name = alias.clone() }
+            if destructive_program(alias) || one(alias,["git","gh","wipefs","blkdiscard","diskutil"]) || exec_sink(alias) { name = alias.clone() }
         }
     }
+    let rx = remote_exec_verdict(c, name)
+    if rx.action == "deny" { return rx }
     if name == "git" { return git_command(policy,a,root) }
     if name == "gh" { return gh_command(a) }
+    if destructive_disk_command(name,a) { return deny("destructive","$name targets raw disk structures or uses a destructive disk operation. Check the target first.") }
     if destructive_program(name) && destructive(name,a,root,dest.home) { return deny("destructive","$name targets protected data or uses a destructive operation. Check the target and use a scoped, reversible change.") }
     Verdict {}
 }
@@ -417,6 +426,7 @@ struct Destinations {
     base: str = "", written: Vec<Vec<Target>> = [],
     inspection: Inspection = Inspection {},
     simple_binary: bool = false,
+    fork_bomb: bool = false,
 }
 
 fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -> Verdict needs { std.sys.Fs, std.sys.Env } {
@@ -430,6 +440,10 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -
         let raw = std.path.join(root,expanded_home(e.file_path,dest.home))
         file.full = std.path.normalize(raw)
         file.real = checked_path(policy,root,raw) ?? { return protected_operand("File or link",e.file_path) }
+        if one(e.tool_name,["Write","Edit","MultiEdit","NotebookEdit"]) &&
+            (raw_block_device(file.full) || raw_block_device(file.real)) {
+            return deny("destructive","Writing directly to a raw block device can destroy disk partitions or data.")
+        }
         if e.pattern != "" && !safe_path(policy,raw,e.pattern) { return protected_operand("File or link",e.file_path) }
         dest.relative = if e.file_path.starts_with("/") && e.cwd.starts_with("/") {
             std.path.relative(e.cwd,e.file_path)
@@ -448,6 +462,9 @@ fn decide(e: ToolEvent, p: Policy, cmds: Vec<Command>, mut dest: Destinations) -
         let v = hard(policy,c,root,p,e,dest,targets)
         if v.action == "deny" { return v }
         dest.written.push(move targets)
+    }
+    if dest.fork_bomb {
+        return deny("destructive","Shell fork bomb can exhaust system processes and freeze the host.")
     }
     if cmds.is_empty() { dest.written.push(if watched { write_targets(e,root,Command {},file) } else { [] }) }
     select_rule(p,e,cmds,mut dest)
@@ -542,15 +559,14 @@ fn evaluate_event(e: ToolEvent, p: Policy, mut dest: Destinations) -> Verdict ne
     if e.command != "" {
         cmds = try {
             let expand = e.command.contains("~") || e.command.contains("$$")
-            if !expand && !e.command.contains("<<") { parse_shell(e.command)? } else {
-                let vars = if expand {
-                    ShellVars { home: dest.home.clone(), tmp: std.sys.Env.var("TMPDIR") ?? "",
-                        pwd: std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone(), user: std.sys.Env.var("USER") ?? "" }
-                } else { ShellVars {} }
-                let parsed = parse_with_vars(e.command,mut vars)?
-                if vars.protected_heredoc { return deny("secret","The redirected heredoc contains a protected .env reference.") }
-                parsed
-            }
+            let vars = if expand {
+                ShellVars { home: dest.home.clone(), tmp: std.sys.Env.var("TMPDIR") ?? "",
+                    pwd: std.sys.Fs.resolve(e.cwd) ?? e.cwd.clone(), user: std.sys.Env.var("USER") ?? "" }
+            } else { ShellVars {} }
+            let parsed = parse_with_vars(e.command,mut vars)?
+            if vars.protected_heredoc { return deny("secret","The redirected heredoc contains a protected .env reference.") }
+            dest.fork_bomb = vars.fork_bomb
+            parsed
         } catch { Invalid { .. } => return deny("syntax","Unresolved shell syntax. Check quoting and submit one complete command.") }
     } else if e.file_path == "" { return deny("event","empty event") }
     let result = decide(e,p,cmds,mut dest)

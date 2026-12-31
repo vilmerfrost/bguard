@@ -91,7 +91,7 @@ reason = "protected"
         "--escalate-cmd","/usr/bin/tee","--escalate-arg",marker.clone()]
     let hard = "rm targets protected data or uses a destructive operation. Check the target and use a scoped, reversible change."
     for off in [true,false] {
-        if !off { std.sys.write_text("$record/profile.md","---\nstatus: on\n---\n")? }
+        if !off { std.sys.write_text("$record/profile.md","---\nstatus: on\n---\n")? } // bsynth-ok: torture fixture writes isolated temp profile
         for item in [("git status","","no denial matched"),("rm -rf /","destructive",hard.clone()),("npx vite","local","configure"),
             ("locked/item","state","protected"),("echo ok >locked/item","state","protected")] {
             let raw = provider_event(provider,repo,item.0,item.0 == "locked/item")

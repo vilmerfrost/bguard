@@ -3,7 +3,7 @@ namespace bguard
 fn restricted_reader(program: str) -> bool {
     let name = lower_ascii(program)
     governed(name) || one(name,["cat","head","tail","less","more","grep","base64","xxd","od","strings",
-        "cp","mv","tar","zip","curl","wget","python","python3","perl","ruby","node","echo","printf",
+        "cp","mv","tar","zip","curl","wget","wget2","fetch","python","python3","perl","ruby","node","echo","printf",
         "sed","awk","diff","wc","uniq","cut","file"])
 }
 

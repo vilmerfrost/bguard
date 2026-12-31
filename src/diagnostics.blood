@@ -37,6 +37,7 @@ fn classify_builtin_cause(code: str) -> str {
         "secret" => "secret_fence",
         "git-push" => "destructive_git",
         "destructive" => "destructive_fs",
+        "remote-exec" => "remote_exec",
         "gh-secret" => "credential_access",
         "admin-merge" => "protected_branch",
         "syntax" => "shell_syntax",
@@ -72,6 +73,7 @@ fn suggest_replacement(cause: str, v: Verdict, e: ToolEvent) -> str {
         "secret_fence" => "Use a public example file, a managed secret reference, or bedit MCP for test fixtures.",
         "destructive_git" => "bgit status && git pull --rebase && git push",
         "destructive_fs" => "Use a scoped reversible command or bgit status to inspect targets first.",
+        "remote_exec" => "Download the script to a local file, inspect it, then execute it explicitly (e.g. curl -fsSL <url> -o /tmp/script.sh && cat /tmp/script.sh).",
         "credential_access" => "Ask the account owner to complete credential operations directly.",
         "protected_branch" => "gh pr merge <PR> --squash",
         "shell_syntax" => "Use native Write/Edit or bedit MCP, or fix shell quoting and retry.",
@@ -397,7 +399,7 @@ Rules support allow, warn, ask, escalate, defer and deny. Ask requires host revi
 Use flag_denied_values, flag_allowed_globs, flag_min_int, flag_max_int and flag_required
 with flag_forms aliases. Stream selectors include stdout_to_pipe, stderr_redirected_to_file
 and ignore_dev_null. JSON diagnostics include always_policy_loaded and policy_layers.
-Group A blocks secret access, forced/deleting pushes, gh credential operations, admin merges and catastrophic filesystem commands.
+Group A blocks secret access, forced/deleting pushes, gh credential operations, admin merges, remote download-to-shell execution and catastrophic filesystem commands.
 Exit 0 allow/pass, 1 mismatches/lint findings/failed torture check, 2 blocked check/explain, invalid input or usage.
 Hook and dispatch return 0 for a delivered decision, including denial.
 "#,

@@ -71,7 +71,13 @@ fn redirect(s: str, mut i: u64, start: u64, stop: u8, mut c: Command,
     spaces(s,mut i)
     let begin = i
     let doc = op == "<<" || op == "<<-"
+    let prev_remote = c.remote_input
+    if sign == '<' && !doc { c.remote_input = false }
     let target = word(s,mut i,mut c,mut out,stop,mut vars,doc,0)?
+    if sign == '<' && !doc {
+        if c.remote_input { c.remote_redirect = true }
+        c.remote_input = prev_remote
+    }
     if doc {
         let raw = s[begin..i].clone()
         docs.push(HereDoc { delimiter: target.clone(), strip: op == "<<-", quoted: raw != target, shell: false })
@@ -165,12 +171,14 @@ fn arguments(w: str, raw: str, mut argv: Vec<str>, mut vars: ShellVars) fails { 
 
 // Step over "function NAME", "coproc [NAME]" and "time" before a block. The
 // commands inside then get their own checks.
-fn named_block(s: str, mut i: u64) -> bool {
+fn named_block(s: str, mut i: u64, mut pending_fn: str) -> bool {
     let j = i
     if keyword(s,i,"function") {
         j += 8
         spaces(s,mut j)
+        let start = j
         while j < s.len() && !separator(peek(s,j)) { j += 1 }
+        if j > start { pending_fn = s[start..j].clone() }
         i = j
         return true
     }
@@ -193,16 +201,27 @@ fn named_block(s: str, mut i: u64) -> bool {
 }
 
 fn sequence(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, mut out: Vec<Command>, mut vars: ShellVars) -> str fails { Invalid } {
-    sequence_piped(s,mut i,stop,depth,inherited,false,mut out,mut vars)?
+    let emitted = false
+    sequence_piped(s,mut i,stop,depth,inherited,false,false,mut emitted,mut out,mut vars)?
 }
 
-fn sequence_piped(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, initial_piped: bool, mut out: Vec<Command>, mut vars: ShellVars) -> str fails { Invalid } {
+priv fn sequence_piped(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, initial_piped: bool,
+    initial_remote: bool, mut emitted_remote: bool, mut out: Vec<Command>, mut vars: ShellVars) -> str fails { Invalid } {
     if depth > 64 { fail Invalid {} }
     let directory = inherited.clone()
     let docs = Vec.new<HereDoc>()
     let cases: u64 = 0
     let arithmetic = stop == 41 && i >= 2 && s.byte(i - 2) == '(' && s.byte(i - 1) == '('
     let piped = initial_piped
+    let remote_pipe = initial_remote
+    let brace_depth: u64 = 0
+    let brace_remote = false
+    let last_group_remote = false
+    let pending_fn = ""
+    let fn_name = ""
+    let fn_depth: u64 = 0
+    let fn_self_calls: u64 = 0
+    let fn_self_fork = false
     let pipe_docs: u64 = 0
     loop {
         spaces(s,mut i)
@@ -225,36 +244,82 @@ fn sequence_piped(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, init
             continue
         }
         if b == '|' {
-            if peek(s,i + 1) == '|' { i += 2; piped = false }
-            else if peek(s,i + 1) == '&' { i += 2; piped = true }
-            else { i += 1; piped = true }
+            if peek(s,i + 1) == '|' { i += 2; piped = false; remote_pipe = false; last_group_remote = false }
+            else if peek(s,i + 1) == '&' { i += 2; piped = true; remote_pipe = remote_pipe || last_group_remote; last_group_remote = false }
+            else { i += 1; piped = true; remote_pipe = remote_pipe || last_group_remote; last_group_remote = false }
             continue
         }
-        if b == ';' || b == ')' || (b == '&' && peek(s,i + 1) != '>') { i += 1; piped = false; continue }
-        if b == '(' {
+        if b == ';' || b == ')' || (b == '&' && peek(s,i + 1) != '>') {
             i += 1
-            nested_piped(s,mut i,41,depth + 1,directory,piped,mut out,mut vars)?
             piped = false
+            remote_pipe = false
+            last_group_remote = false
+            continue
+        }
+        if b == '(' {
+            let empty_parens = peek(s,i + 1) == ')'
+            i += 1
+            let sub_remote = false
+            nested_piped(s,mut i,41,depth + 1,directory,piped,remote_pipe,mut sub_remote,mut out,mut vars)?
+            if !empty_parens { pending_fn = "" }
+            if sub_remote {
+                emitted_remote = true
+                if brace_depth > 0 { brace_remote = true }
+            }
+            last_group_remote = sub_remote
+            piped = false
+            remote_pipe = false
             continue
         }
         if keyword(s,i,"for") {
             directory = loop_body(s,mut i,depth,directory,mut out,mut vars)?
             piped = false
+            remote_pipe = false
+            last_group_remote = false
             continue
         }
         if keyword(s,i,"do") {
             i += 2
             directory = sequence(s,mut i,1,depth + 1,directory,mut out,mut vars)?
             piped = false
+            remote_pipe = false
+            last_group_remote = false
             continue
         }
         if keyword(s,i,"case") { cases += 1 }
         if keyword(s,i,"esac") && cases > 0 { cases -= 1 }
-        let control = for key in ["if","then","elif","else","fi","while","until","!","{","}","done","esac"] {
+        if keyword(s,i,"{") {
+            i += 1
+            brace_depth += 1
+            if pending_fn != "" && fn_name == "" {
+                fn_name = pending_fn.clone()
+                fn_depth = brace_depth
+                fn_self_calls = 0
+                fn_self_fork = false
+            }
+            pending_fn = ""
+            continue
+        }
+        if keyword(s,i,"}") {
+            i += 1
+            if fn_name != "" && brace_depth == fn_depth {
+                fn_name = ""
+                fn_depth = 0
+                fn_self_calls = 0
+                fn_self_fork = false
+            }
+            if brace_depth > 0 {
+                brace_depth -= 1
+                last_group_remote = brace_remote
+                if brace_depth == 0 { brace_remote = false }
+            }
+            continue
+        }
+        let control = for key in ["if","then","elif","else","fi","while","until","!","done","esac"] {
             if keyword(s,i,key) { i += key.len(); break true }
         } else { false }
-        if control || named_block(s,mut i) { continue }
-        let c = Command { depth, directory: directory.clone(), stdin_from_pipe: piped }
+        if control || named_block(s,mut i,mut pending_fn) { continue }
+        let c = Command { depth, directory: directory.clone(), stdin_from_pipe: piped, remote_pipe }
         let body = ""
         let first_doc = docs.len()
         while i < s.len() && peek(s,i) != stop {
@@ -283,10 +348,25 @@ fn sequence_piped(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, init
             c.operator = s[start..i].clone()
         } else if op == 10 { c.operator = "\n" }
         if c.operator == "|" || c.operator == "|&" { c.stdout_to_pipe = true }
+        if c.argv.len() == 1 && c.operator == "" && c.redirects.is_empty() && c.assignments.is_empty() &&
+            peek(s,i) == '(' && peek(s,i + 1) == ')' {
+            pending_fn = c.argv[0].clone()
+        } else {
+            pending_fn = ""
+        }
+        if fn_name != "" && !c.argv.is_empty() && c.argv[0] == fn_name {
+            fn_self_calls += 1
+            if c.stdin_from_pipe || c.stdout_to_pipe || c.operator == "&" { fn_self_fork = true }
+            if fn_self_calls >= 2 && fn_self_fork { vars.fork_bomb = true }
+        }
         if c.argv.is_empty() {
             for w in c.assignments {
                 let eq = w.find("=") ?? { fail Invalid {} }
-                vars.locals.insert(w[0..eq].clone(),w[eq + 1..].clone())
+                let key = w[0..eq].clone()
+                let val = w[eq + 1..].clone()
+                if c.remote_input && has_remote_placeholder(val) { vars.remote_vars.insert(key.clone()) }
+                else { let _ = vars.remote_vars.remove(key) }
+                vars.locals.insert(move key,move val)
             }
         } else if c.argv[0] == "unset" && !piped && !one(c.operator,["|","|&","&"]) {
             for j in 1..c.argv.len() {
@@ -307,8 +387,15 @@ fn sequence_piped(s: str, mut i: u64, stop: u8, depth: u64, inherited: str, init
             let begin = if piped { pipe_docs } else { first_doc }
             for j in begin..docs.len() { docs[j].shell = true }
         }
+        let stage_remote = command_emits_remote(c)
+        if stage_remote {
+            emitted_remote = true
+            if brace_depth > 0 { brace_remote = true }
+        }
         if !piped { pipe_docs = first_doc }
         piped = c.operator == "|" || c.operator == "|&"
+        remote_pipe = piped && stage_remote
+        last_group_remote = false
     }
 }
 

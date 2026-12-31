@@ -19,6 +19,9 @@ pub struct Command {
     stdout_redirected_to_non_null: bool = false,
     stderr_redirected_to_file: bool = false,
     stderr_redirected_to_non_null: bool = false,
+    remote_pipe: bool = false,
+    remote_input: bool = false,
+    remote_redirect: bool = false,
 }
 
 fn peek(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
@@ -66,6 +69,8 @@ struct ShellVars {
     home: str = "", tmp: str = "", pwd: str = "", user: str = "",
     locals: Map<str,str> = Map.new<str,str>(), remaining: u64 = 1048576,
     protected_heredoc: bool = false,
+    fork_bomb: bool = false,
+    remote_vars: Set<str> = Set.new<str>(),
 }
 
 fn ident_byte(b: u8, first: bool) -> bool {
@@ -74,7 +79,7 @@ fn ident_byte(b: u8, first: bool) -> bool {
 
 // Return the selected literal and separately expose any operand to inspect.
 // A substitution in a default must not replace a known value in the outer argv.
-fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut operand: str) -> str {
+fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut operand: str, mut is_remote: bool) -> str {
     let start = i - 1
     let braced = peek(s,i) == '{'
     if braced { i += 1 }
@@ -114,7 +119,10 @@ fn parameter(s: str, mut i: u64, vars: ShellVars, directory: str, mut operand: s
         else if key == "PWD" { std.path.join(vars.pwd,directory) }
         else if key == "USER" { vars.user.clone() }
         else { "" }
-    if !alternate && v != "" { return v }
+    if !alternate && v != "" {
+        if vars.remote_vars.contains(key) { is_remote = true }
+        return v
+    }
     if operand != "" { return "" }
     if fallback != "" { return fallback }
     s[start..i].clone()
@@ -127,15 +135,17 @@ fn process_sub(s: str, i: u64) -> bool {
 // Nested shells share the work budget but leave the caller's bindings alone.
 fn nested(s: str, mut i: u64, stop: u8, depth: u64, directory: str,
     mut out: Vec<Command>, mut vars: ShellVars) fails { Invalid } {
-    nested_piped(s,mut i,stop,depth,directory,false,mut out,mut vars)?
+    let emitted = false
+    nested_piped(s,mut i,stop,depth,directory,false,false,mut emitted,mut out,mut vars)?
 }
 
-fn nested_piped(s: str, mut i: u64, stop: u8, depth: u64, directory: str,
-    initial_piped: bool, mut out: Vec<Command>, mut vars: ShellVars) fails { Invalid } {
+priv fn nested_piped(s: str, mut i: u64, stop: u8, depth: u64, directory: str,
+    initial_piped: bool, initial_remote: bool, mut emitted_remote: bool, mut out: Vec<Command>, mut vars: ShellVars) fails { Invalid } {
     let local = vars.clone()
-    let _ = sequence_piped(s,mut i,stop,depth,directory,initial_piped,mut out,mut local)?
+    let _ = sequence_piped(s,mut i,stop,depth,directory,initial_piped,initial_remote,mut emitted_remote,mut out,mut local)?
     vars.remaining = local.remaining
     vars.protected_heredoc = local.protected_heredoc
+    vars.fork_bomb = vars.fork_bomb || local.fork_bomb
 }
 
 fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
@@ -155,8 +165,11 @@ fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
         if buf.len() > 65536 { fail Invalid {} }
         let b = s.byte(i)
         if quote == 0 && process_sub(s,i) {
+            let is_input_sub = b == '<'
             i += 2
+            let first = out.len()
             nested(s,mut i,41,c.depth + 1,c.directory,mut out,mut vars)?
+            if is_input_sub && commands_have_remote_fetcher(out,first) { c.remote_input = true }
             buf.push_str("<process>")
             c.dynamic = true
             continue
@@ -185,6 +198,7 @@ fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
             if b == 36 { i += 1 }
             let first = out.len()
             nested(s,mut i,close,c.depth + 1,c.directory,mut out,mut vars)?
+            if commands_have_remote_fetcher(out,first) { c.remote_input = true }
             if out.len() == first + 1 && out[first].argv.len() == 2 && out[first].argv[0] == "echo" {
                 buf.push_str(out[first].argv[1])
             } else { buf.push_str("<substitution>") }
@@ -193,7 +207,9 @@ fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
         }
         if b == 36 && !delimiter {
             let operand = ""
-            let value = parameter(s,mut i,vars,c.directory,mut operand)
+            let is_remote = false
+            let value = parameter(s,mut i,vars,c.directory,mut operand,mut is_remote)
+            if is_remote { c.remote_input = true }
             if operand.contains("$$") || operand.contains("\x60") {
                 let pos: u64 = 0
                 let arg = Command { directory: c.directory.clone(), depth: c.depth + 1 }
@@ -209,6 +225,7 @@ fn word(s: str, mut i: u64, mut c: Command, mut out: Vec<Command>, stop: u8,
                     }
                 }
                 if value == "" && arg.dynamic { c.dynamic = true }
+                if value == "" && arg.remote_input { c.remote_input = true }
             } else if value == "" { buf.push_str(operand) }
             buf.push_str(value)
             continue
@@ -237,10 +254,11 @@ fn folded_name(w: str) -> str {
     if folded == "" { name } else { folded }
 }
 
-fn shell_name(name: str) -> bool { one(name, ["sh","bash","zsh","dash","ksh"]) }
+fn shell_name(name: str) -> bool { one(name, ["sh","bash","zsh","dash","ksh","fish"]) }
 
 fn unset_var(mut vars: ShellVars, key: str) {
     let _ = vars.locals.remove(key)
+    let _ = vars.remote_vars.remove(key)
     if key == "HOME" { vars.home = "" }
     if key == "TMPDIR" { vars.tmp = "" }
     if key == "USER" { vars.user = "" }
@@ -251,12 +269,19 @@ fn unset_var(mut vars: ShellVars, key: str) {
 // env -u applies after argument expansion and only to the launched program.
 fn child_script(script: str, c: Command, removed: Vec<str>, mut out: Vec<Command>,
     mut vars: ShellVars) fails { Invalid } {
+    child_script_piped(script,c,removed,false,false,mut out,mut vars)?
+}
+
+priv fn child_script_piped(script: str, c: Command, removed: Vec<str>, initial_piped: bool,
+    initial_remote: bool, mut out: Vec<Command>, mut vars: ShellVars) fails { Invalid } {
     let local = vars.clone()
     for key in removed { unset_var(mut local,key) }
     let pos: u64 = 0
-    let _ = sequence(script,mut pos,0,c.depth + 1,c.directory,mut out,mut local)?
+    let emitted = false
+    let _ = sequence_piped(script,mut pos,0,c.depth + 1,c.directory,initial_piped,initial_remote,mut emitted,mut out,mut local)?
     vars.remaining = local.remaining
     vars.protected_heredoc = local.protected_heredoc
+    vars.fork_bomb = vars.fork_bomb || local.fork_bomb
 }
 
 fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars) -> str fails { Invalid } {
@@ -277,11 +302,14 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
             c.wrapper_args = a.slice(0,p)
             c.argv = a.slice(p,a.len())
             out.push(c.clone())
+            let parsed_script = if (c.remote_input || c.remote_redirect) && script.contains("<substitution>") {
+                script.replace("<substitution>", "true")
+            } else { script.clone() }
             if name == "eval" && removed.is_empty() {
                 let pos: u64 = 0
-                return sequence(script,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
+                return sequence(parsed_script,mut pos,0,c.depth + 1,c.directory,mut out,mut vars)?
             }
-            child_script(script,c,removed,mut out,mut vars)?
+            child_script(parsed_script,c,removed,mut out,mut vars)?
             return c.directory.clone()
         }
         if !wrapper_name(name) || lookup_only(name,a,p + 1) { break }
@@ -301,7 +329,7 @@ fn wrapped(mut c: Command, mut out: Vec<Command>, body: str, mut vars: ShellVars
                 c.wrapper_args = a.slice(0,start)
                 c.argv = a.slice(start,a.len())
                 out.push(c.clone())
-                child_script(script,c,removed,mut out,mut vars)?
+                child_script_piped(script,c,removed,c.stdin_from_pipe,c.remote_pipe,mut out,mut vars)?
                 return c.directory.clone()
             }
             if name == "env" {

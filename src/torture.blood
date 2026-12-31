@@ -74,7 +74,7 @@ fn file_cases(root: str) -> (bool,bool,bool) needs { std.sys.Fs, std.sys.Env } f
     let links = true
     for target in [".env","client.pem"] {
         let link = if target == ".env" { "safe.txt" } else { "link" }
-        std.sys.write_text(std.path.join(root,target),"fixture")?
+        std.sys.write_text(std.path.join(root,target),"fixture")? // bsynth-ok: torture fixture writes two temp files
         std.sys.Fs.symlink(target,std.path.join(root,link))?
         let e = ToolEvent { file_path: link.clone(), cwd: root.clone() }
         let c = ToolEvent { command: "cat $link", cwd: root.clone() }
@@ -305,6 +305,8 @@ fn torture() -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.
     let latency = hook_p50(false) ?? std.u64.MAX
     names.push("P24 50-rule hook evaluation p50=$latency ns (<100000 ns)")
     results.push(latency < 100000)
+    names.push("built-in remote-exec, fork bomb and raw block-device safety floor (0 false positives)")
+    results.push(remote_exec_and_safety_cases())
     let passed: u64 = 0
     for i in 0..results.len() {
         let name = names[i]

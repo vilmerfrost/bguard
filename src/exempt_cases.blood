@@ -78,7 +78,7 @@ fn linked_keys(root: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { Inva
     if approval(root,cmd,p).deny_code != "secret" { return false }
     std.sys.Fs.remove(path)?
     for name in [".env",".ssh/id_ed25519"] {
-        std.sys.write_text("$root/$name","fixture")?
+        std.sys.write_text("$root/$name","fixture")? // bsynth-ok: torture fixture writes isolated temp files
         std.sys.Fs.symlink("../$name",path)?
         if approval(root,cmd,p).deny_code != "secret" { return false }
         std.sys.Fs.remove(path)?
@@ -139,7 +139,7 @@ fn layered_cases(root: str) -> bool needs { std.sys.Fs } fails { Invalid, std.sy
     let p = load_policies("",dirs)?
     if p.rules.len() != 2 || p.rules[0].id != "global" || p.rules[1].id != "repo" { return false }
     for bad in ["[[rules]","[[rules]]\nid='global'\naction='deny'","[[escalate]]\nname='global'\nalways=true"] {
-        std.sys.write_text(file,bad)?
+        std.sys.write_text(file,bad)? // bsynth-ok: torture fixture writes isolated temp policy
         if !(try load_policies("",dirs)).is_err() { return false }
     }
     true
