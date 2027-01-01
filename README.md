@@ -18,13 +18,13 @@ Replay borrows records from the validated log. Nested objects can be checked wit
 
 **Zero-Friction Hard-Denylist**. All adapters allow valid calls by default on every host and repository. Group A and explicit policy denials or deferrals still block calls. No command registration is required. Upgrading from v2 opens access to arbitrary tools, scripts, network requests and repository changes. Review host approvals and add any local restrictions before upgrading.
 
-A local PreToolUse command and intent firewall for macOS and Linux. The CLI, parsers, rules, fixtures and tests use Blood 0.0.28, with 0% Python. bguard never executes an event.
+A local PreToolUse command and intent firewall for macOS and Linux. The CLI, parsers, rules, fixtures and tests use Blood 0.0.30, with 0% Python. bguard never executes an event.
 
 **A hook cannot provide an OS kernel sandbox.** A file or link can change after the check. A permitted tool can read other files through its configuration, plugins, aliases, a recursive directory walk or the code it runs. Pair the hook with macOS Seatbelt or Linux Bubblewrap, a trusted executable search path, restricted credentials and an independent approval step. Treat the hook process, its working directory, its policy, the host adapter and the reported event as trusted inputs to the enforcement boundary. Block on a missing response, malformed output, timeout or abnormal termination.
 
 ## Local telemetry
 
-The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/550f76d80d85b262344aac10eccbf5ebeb0be5d8).
+The CLI uses [btelemetry 0.4.0](https://github.com/vilmerfrost/btelemetry/tree/a799c5ae9b9c2e89adea758faba76786eba658ba).
 Source builds need a C11 compiler for its peak RSS shim. The dependency has
 `.Clock`, `.Env`, `.Fs` and FFI access. Each invocation logs a timestamp,
 the tool and a known command name, the project basename, elapsed time, peak RSS,
@@ -40,7 +40,7 @@ Project names can be sensitive. Set `BLOODTOOLS_TELEMETRY=0` or
 
 ## Build
 
-Install Blood 0.0.28 and a C11 compiler. `package.lock` pins [bsafe 0.4.0](https://github.com/vilmerfrost/bsafe/tree/5909e486fe6172e4fce9e4db148a1c7afb95220c) with only the `.Fs` capability and the compiler's `toml` and `regex` packages.
+Install Blood 0.0.30 and a C11 compiler. `package.lock` pins [bsafe 0.4.0](https://github.com/vilmerfrost/bsafe/tree/3fdf67b81db1f736e43bbb25644c440523136567) with only the `.Fs` capability and the compiler's `toml` and `regex` packages.
 
 ```sh
 blood pkg fetch

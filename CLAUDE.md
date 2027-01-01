@@ -4,7 +4,7 @@ For `explain` text, label the first line of an allow with `no policy loaded` onl
 
 Only a direct literal `explain` call to the running image may skip the outer argument fence for `--cmd` and `--file` values. Keep both space and equals forms in `options()`. Verify the first PATH candidate or the explicit path by file ID. Keep all other `bguard` operands fenced even under `allow_secret_globs`. Preserve metadata checks on the simulated file and apply policy before masking the trace. `check` takes stdin only. Keep the paired cases in `src/inspection_cases.blood`.
 
-Build with Blood 0.0.28. Check `bguard --version`, `bguard explain --help` and `bguard explain --cmd 'git status' --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
+Build with Blood 0.0.30. Check `bguard --version`, `bguard explain --help` and `bguard explain --cmd 'git status' --json` when changing the CLI. Keep usage hints on stderr and machine output on stdout.
 
 Compile the bsafe fence once per policy. Keep both `.env*` and `.ssh` in the extra globs. Block public SSH keys and env examples. Tests 80–82 verify these denials, all six allow/deny/escalate transitions and the direct Codex hook.
 
@@ -22,7 +22,7 @@ Replay borrows records from the validated log. Index nested envelopes in one val
 
 Rule #1 is to run `blood guide` before editing Blood code. Read `blood guide std`, `blood guide packages`, `blood guide ffi` and `blood guide list`. Inspect the symbols with `blood show` and `blood map --hotspots`.
 
-Use Blood 0.0.28. Keep the implementation and tests 0% Python. Never execute event text. Keep functions at 450 lines or less. Use `provide { std.sys.Host }` only in main.blood or test blocks. Only use hang watchdogs of at least 5000 ms. Check the release p50 budget independently of hang watchdogs.
+Use Blood 0.0.30. Keep the implementation and tests 0% Python. Never execute event text. Keep functions at 450 lines or less. Use `provide { std.sys.Host }` only in main.blood or test blocks. Only use hang watchdogs of at least 5000 ms. Check the release p50 budget independently of hang watchdogs.
 
 Keep the bsafe and btelemetry 0.4.0 pins in sync with README.md and package.lock. Emit `btelemetry.Outcome.Refused` on policy and firewall denials. Do not edit the dependency checkout. Do not put personal paths or private names in source, docs or fixtures. Keep this repository local. Update the relevant documentation with each change.
 

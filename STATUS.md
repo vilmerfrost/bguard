@@ -1,6 +1,6 @@
 # bguard 3.5.0
 
-Blood 0.0.28 uses bsafe 0.4.0, btelemetry 0.4.0 and the compiler's TOML and regex packages. See [README.md](README.md) for rule syntax and action priority.
+Blood 0.0.30 uses bsafe 0.4.0, btelemetry 0.4.0 and the compiler's TOML and regex packages. See [README.md](README.md) for rule syntax and action priority.
 
 Mandatory policy files load before optional sources and remain active with repo scope off. Diagnostic JSON reports the loaded sources. Claude and Codex hooks keep the native response format.
 
